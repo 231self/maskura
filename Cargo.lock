@@ -2884,6 +2884,7 @@ dependencies = [
  "maskura-customer-config",
  "maskura-error",
  "maskura-mcp-protocol",
+ "maskura-object-crypto",
  "maskura-pipeline-config",
  "maskura-wasm-runtime",
  "md-5 0.10.6",
@@ -2963,6 +2964,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "maskura-object-crypto"
+version = "0.7.37"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "hex",
+ "hkdf",
+ "ml-kem",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "maskura-pipeline-config"
 version = "0.7.37"
 dependencies = [
@@ -3007,6 +3024,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "x25519-dalek",
+]
+
+[[package]]
+name = "maskura-plugin-crypto-whole-object"
+version = "0.7.37"
+dependencies = [
+ "maskura-object-crypto",
+ "maskura-plugin-sdk",
+ "serde_json",
 ]
 
 [[package]]
@@ -3080,6 +3106,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "maskura-test-plugin-object-transformer"
+version = "0.7.37"
+dependencies = [
+ "maskura-plugin-sdk",
+]
+
+[[package]]
 name = "maskura-test-plugin-transformer"
 version = "0.7.37"
 dependencies = [
@@ -3098,10 +3131,13 @@ name = "maskura-wasm-runtime"
 version = "0.7.37"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "hex",
  "maskura-error",
+ "maskura-object-crypto",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "wasmtime",
  "wasmtime-wasi",

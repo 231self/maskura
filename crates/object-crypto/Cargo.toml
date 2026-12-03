@@ -1,0 +1,20 @@
+[package]
+name = "maskura-object-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared whole-object and hybrid envelope cryptography: X25519+ML-KEM-768 key establishment and the streaming MSKURA01 object envelope."
+
+[dependencies]
+base64 = "0.23"
+hkdf.workspace = true
+sha2 = "0.10"
+ml-kem.workspace = true
+x25519-dalek.workspace = true
+aes-gcm.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
