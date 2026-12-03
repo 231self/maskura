@@ -308,6 +308,18 @@ signatures — regenerate them if you need native S3 tools.
   `stable-encrypt`
   (AES-SIV) is opt-in for JOIN keys and derives from the API key secret, never
   the raw secret.
+- **Whole-object encryption** (ADR 0039): signed `[[encryption]]` rules make
+  encryption mandatory for matching keys. The complete byte stream is
+  encrypted by the `whole-object-encrypt` object-transformer plugin into an
+  authenticated `MSKURA01` envelope (per-object hybrid-wrapped DEK,
+  length-and-order-bound final frame); stored content type is forced to
+  `application/octet-stream`; reads serve ciphertext only. The recipient
+  public key comes exclusively from the signed policy, and the private key
+  never leaves the client. Objects under an encrypted scope fail closed (403)
+  when the gateway-authored encryption markers are absent, so a plaintext
+  object that predates a rule can never be served through the encrypted
+  path as if it were protected. Marker metadata names are reserved against
+  every customer write.
 - Every authenticated request resolves its user through the
   `WorkspaceStorageRepository` to a canonical `WorkspaceId`. Workspace IDs are
   opaque, used unchanged, and limited to 1–128 ASCII characters from

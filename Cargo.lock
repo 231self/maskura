@@ -1449,9 +1449,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -2809,18 +2809,21 @@ dependencies = [
 
 [[package]]
 name = "maskura"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.23.1",
+ "bytes",
  "clap",
  "dirs",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "hkdf",
  "libc",
  "maskura-customer-config",
+ "maskura-object-crypto",
  "maskura-pipeline-config",
  "ml-kem",
  "rand 0.8.8",
@@ -2829,13 +2832,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-util",
  "windows-sys 0.61.2",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "maskura-customer-config"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2845,14 +2850,14 @@ dependencies = [
 
 [[package]]
 name = "maskura-error"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "maskura-gateway"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "aes-siv",
@@ -2932,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-mcp"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2954,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-mcp-protocol"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "quick-xml",
  "schemars",
@@ -2965,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-object-crypto"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -2981,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-pipeline-config"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
@@ -3001,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-crypto-deterministic"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "aes-siv",
  "base64 0.23.1",
@@ -3011,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-crypto-envelope"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3028,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-crypto-whole-object"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-object-crypto",
  "maskura-plugin-sdk",
@@ -3037,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-filter-email"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-pii-core",
  "maskura-plugin-sdk",
@@ -3045,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-filter-payment-card"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-pii-core",
  "maskura-plugin-sdk",
@@ -3053,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-filter-pii"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-pii-core",
  "maskura-plugin-sdk",
@@ -3061,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-filter-ssn"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-pii-core",
  "maskura-plugin-sdk",
@@ -3069,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-pii-core"
-version = "0.7.37"
+version = "0.8.0"
 
 [[package]]
 name = "maskura-plugin-sdk"
@@ -3080,14 +3085,14 @@ dependencies = [
 
 [[package]]
 name = "maskura-plugin-transform-noop"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-sdk",
 ]
 
 [[package]]
 name = "maskura-policy"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "ciborium",
  "ed25519-dalek",
@@ -3100,35 +3105,35 @@ dependencies = [
 
 [[package]]
 name = "maskura-test-plugin-binary-reductor"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "wit-bindgen 0.61.1",
 ]
 
 [[package]]
 name = "maskura-test-plugin-object-transformer"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-sdk",
 ]
 
 [[package]]
 name = "maskura-test-plugin-transformer"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-sdk",
 ]
 
 [[package]]
 name = "maskura-test-plugin-transformer-context"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "maskura-plugin-sdk",
 ]
 
 [[package]]
 name = "maskura-wasm-runtime"
-version = "0.7.37"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

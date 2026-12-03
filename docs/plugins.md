@@ -159,3 +159,28 @@ intentionally deferred.
 
 Typed binary formats can additionally use the `binary-reductor` world from the
 same WIT package. See [Binary adapters](binary-adapters.md).
+
+## The `object-transformer` world
+
+Whole-object encryption uses a second streaming world in the same WIT
+package, `maskura:plugin/object-transformer@0.1.0`:
+
+```wit
+world object-transformer { /* begin(context) -> header, update(chunk) -> frames, finish() -> final frame */ }
+```
+
+Object guests transform complete byte streams rather than decoded records, so
+arbitrary binaries (images, exports, columnar files) can be encrypted without
+any format assumptions. The host supplies the context plus an explicit
+32-byte entropy seed — never host-generated randomness inside the runtime —
+and enforces per-call output bounds (header 4096 bytes; frames bounded by
+input plus one chunk plus 21 bytes of framing), fuel, deadlines, cancellation,
+and guest memory. Object components receive **no host imports at all** (no
+WASI): no clocks, files, sockets, environment, or randomness beyond the seed.
+
+The official `whole-object-encrypt` plugin (`plugins/crypto/whole-object-encrypt/`)
+implements the `MSKURA01` envelope described in
+[Encryption](encryption.md#whole-object-encryption-mskura01) and ADR 0039.
+Object-world components are catalog-visible for policy resolution but never
+join catalog-order record pipelines; signed `[[encryption]]` rules are the
+only way to execute them.

@@ -89,6 +89,54 @@ Each encrypted field becomes a JSON object with five fields:
 - `enc_dek` is the 1120-byte hybrid encapsulation (base64).
 - `ct` / `tag` are the AES-256-GCM ciphertext and authentication tag.
 
+## Whole-object encryption (`MSKURA01`)
+
+When a signed pipeline file declares an `[[encryption]]` rule for a
+workspace/bucket/prefix (see the
+[configuration reference](reference/configuration.md#whole-object-encryption-rules)),
+matching writes encrypt the **entire object** as an opaque byte stream through
+the official `whole-object-encrypt` Wasm plugin, and normal reads return
+ciphertext. Decryption always happens client-side with the recipient private
+key; the gateway never sees it.
+
+Format (all integers big-endian):
+
+- Header: magic `MSKURA01`, exact header length, key ID (1-128 UTF-8 bytes),
+  chunk size, a 4-byte nonce prefix derived from the object seed, the
+  SHA-256 fingerprint of the recipient public key, and a 1120-byte hybrid
+  wrapped per-object DEK (same X25519 + ML-KEM-768 construction as field
+  envelopes, under the distinct HKDF info domain
+  `maskura/hybrid/whole-object-dek/v1`).
+- Frames: 1-byte flags (bit 0 = final), 4-byte length, then AES-256-GCM
+  output. `nonce = nonce_prefix || chunk_index`. Every frame authenticates
+  `SHA-256(header) || chunk_index || flags || plaintext_len ||
+  total_chunks || total_plaintext_bytes`; the final frame carries the object
+  totals. Truncation, reordering, duplication, trailing bytes, header
+  tampering, and wrong keys all fail verification in the client.
+
+Guarantees and boundaries:
+
+- A matching write either stores the envelope or fails; there is no
+  plaintext fallback. The stored `Content-Type` is `application/octet-stream`
+  and the original content type is kept in a gateway-owned metadata marker.
+- GET/HEAD/Range serve ciphertext. Reads under an encrypted scope fail
+  closed (403) on objects that lack the encryption markers, so a pre-rule
+  plaintext object is never served as if protected. `partNumber` reads are
+  rejected.
+- Metadata (keys, tags, sizes, marker names) stays visible: the feature
+  protects object content, not object metadata.
+- Multipart completion is deterministic: the seed is wrapped at initiation,
+  bound to the upload identity and frozen resolution, and re-derived per
+  completion from the selected parts, so retries reproduce identical
+  ciphertext while changed part selection rotates the key and nonce.
+- Key rotation changes new writes only; old ciphertext keeps decrypting
+  through the key ID embedded in its header.
+
+Clients: `maskura-object-crypto` (Rust), the CLI (`maskura get --decrypt`),
+and `decrypt_payload` / `decryptPayload` in the Python and TypeScript SDKs
+auto-detect `MSKURA01` and verify the whole envelope before publishing any
+plaintext. ADR 0039 records the design.
+
 ## Key format
 
 Keys are a single base64 blob of fixed-length concatenation, wrapped in PEM:

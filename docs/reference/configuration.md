@@ -109,6 +109,41 @@ unqualified references search local filesystem components. See
 Author, sign, and inspect a file with `maskura pipelines init-key`,
 `maskura pipelines sign`, `maskura pipelines verify`, and `maskura pipelines check`.
 
+##### Whole-object encryption rules
+
+A signed pipeline file may declare a top-level `[[encryption]]` array. Matching
+writes must be encrypted end-to-end; there is no plaintext fallback:
+
+```toml
+[[encryption]]
+bucket = "customer-data"
+prefix = "exports/"            # optional; segment-aligned, empty = whole bucket
+plugin = "whole-object-encrypt:1.0.0"   # exactly pinned object-transformer component
+key_id = "team-2026-01"        # 1-128 UTF-8 bytes
+public_key = """-----BEGIN MASKURA HYBRID PUBLIC KEY-----
+...
+-----END MASKURA HYBRID PUBLIC KEY-----"""
+chunk_size = 1048576           # optional; 64 KiB - 4 MiB, default 1 MiB
+```
+
+- `workspace = "..."` scopes a rule to one workspace; without it the rule is
+  global to every workspace of the deployment (hosted integrations must scope
+  rules explicitly).
+- Selection is deterministic: longest normalized prefix wins, an exact
+  workspace rule beats a global rule at equal length, and any remaining tie
+  or duplicate scope is a startup error.
+- The named component must exist in the local catalog and declare the
+  `maskura:plugin/object-transformer@0.1.0` world. When the file carries an
+  `[identity]` section, every encryption plugin needs an entry, and its
+  `config_hash` pins the canonical encryption config.
+- A rule overlapping an operator `MASKURA_BYTE_PRESERVING_SCOPES` entry in the
+  same bucket fails startup; disjoint prefixes may coexist.
+- Encrypted objects carry read markers (`x-amz-meta-maskura-encryption:
+  whole-object-v1`, `x-amz-meta-maskura-key-id`,
+  `x-amz-meta-maskura-original-content-type`). These names are reserved: any
+  request metadata using them is rejected. See
+  [ADR 0039](../adr/0039-whole-object-encryption.md).
+
 ### Limits and spool
 
 | TOML key | Environment override | Default and behavior |
