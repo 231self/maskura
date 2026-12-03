@@ -698,6 +698,7 @@ mod multipart_listing_validation_tests {
                 plugin_snapshot: serde_json::json!({}),
                 max_staged_bytes: 0,
                 verified_policy: None,
+                encryption_seed: None,
             },
             lifecycle: MultipartLifecycle::Open,
             staged_bytes: 0,
@@ -860,6 +861,7 @@ mod multipart_listing_validation_tests {
             plugin_snapshot: serde_json::json!({}),
             max_staged_bytes: 0,
             verified_policy: None,
+            encryption_seed: None,
         };
         snapshot
             .metadata

@@ -220,6 +220,14 @@ pub(crate) async fn begin_streaming_sink(
     // Validate before any backend acquires a sink or admits a durable intent.
     // File and memory stores obey the same reserved-name boundary as S3.
     let expected_metadata = match metadata.as_ref() {
+        Some(stored) if stored.encryption_markers => {
+            crate::transaction::metadata::encode_with_encryption_markers(
+                content_type,
+                &stored.representation_headers,
+                &stored.user_metadata,
+            )
+            .map_err(|detail| StreamingPutError::InvalidRequest(detail.to_string()))?
+        }
         Some(stored) => crate::transaction::metadata::encode_with_representation(
             content_type,
             &stored.representation_headers,

@@ -52,7 +52,36 @@ pub struct MultipartIdentity {
     pub upload_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+use sha2::{Digest, Sha256};
+
+/// Wrapped per-upload encryption seed (ADR 0039). The bytes are the staging
+/// `KeyWrapping` ciphertext of a versioned payload binding the seed to the
+/// upload identity and frozen resolution. Debug and serde stay redacted at
+/// the wrapper boundary; only the snapshot container omits the whole field
+/// when absent.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WrappedEncryptionSeed(Vec<u8>);
+
+impl core::fmt::Debug for WrappedEncryptionSeed {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("WrappedEncryptionSeed")
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl WrappedEncryptionSeed {
+    pub(crate) fn new(wrapped: Vec<u8>) -> Self {
+        Self(wrapped)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MultipartSnapshot {
     pub metadata: BTreeMap<String, String>,
     pub tags: BTreeMap<String, String>,
@@ -69,6 +98,131 @@ pub struct MultipartSnapshot {
     /// operation (part upload, abort, complete, list-parts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_policy: Option<crate::policy_gate::VerifiedPolicy>,
+    /// Wrapped per-upload encryption seed, present only for uploads initiated
+    /// under an `encrypted` resolution scope (ADR 0039). Omitted from
+    /// serialization when absent so pre-existing snapshot bytes and
+    /// staged-artifact digests are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_seed: Option<WrappedEncryptionSeed>,
+}
+
+impl core::fmt::Debug for MultipartSnapshot {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("MultipartSnapshot")
+            .field("metadata", &self.metadata)
+            .field("tags", &self.tags)
+            .field("checksum_mode", &self.checksum_mode)
+            .field("destination", &self.destination)
+            .field("plugin_snapshot", &self.plugin_snapshot)
+            .field("max_staged_bytes", &self.max_staged_bytes)
+            .field("verified_policy", &self.verified_policy)
+            .field("encryption_seed", &self.encryption_seed)
+            .finish()
+    }
+}
+
+/// Versioned plaintext payload bound to one upload: `[1] || seed(32) ||
+/// binding_digest(32)`, where the binding digest covers the upload identity
+/// and the frozen encrypted resolution fingerprint. `KeyWrapping` carries no
+/// AAD parameter, so this explicit binding is verified after unwrap.
+const SEED_PAYLOAD_VERSION: u8 = 1;
+pub(crate) const ENCRYPTION_SEED_BYTES: usize = 32;
+
+pub(crate) fn seed_binding_digest(
+    workspace_id: &str,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    resolution_fingerprint: &str,
+) -> [u8; 32] {
+    // canonical_json: serde_json map keys sort lexicographically.
+    let canonical = serde_json::json!({
+        "bucket": bucket,
+        "key": key,
+        "resolution_fingerprint": resolution_fingerprint,
+        "upload_id": upload_id,
+        "workspace_id": workspace_id,
+    });
+    let encoded = serde_json::to_vec(&canonical).expect("canonical binding is serializable");
+    Sha256::digest(encoded).into()
+}
+
+pub(crate) fn build_seed_payload(
+    seed: &[u8; ENCRYPTION_SEED_BYTES],
+    workspace_id: &str,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    resolution_fingerprint: &str,
+) -> Vec<u8> {
+    let binding = seed_binding_digest(workspace_id, bucket, key, upload_id, resolution_fingerprint);
+    let mut payload = Vec::with_capacity(1 + ENCRYPTION_SEED_BYTES + 32);
+    payload.push(SEED_PAYLOAD_VERSION);
+    payload.extend_from_slice(seed);
+    payload.extend_from_slice(&binding);
+    payload
+}
+
+/// Verify a decrypted seed payload against the upload identity; returns the
+/// seed and zeroes the plaintext wrapper on success paths through `Zeroizing`.
+pub(crate) fn parse_seed_payload(
+    plaintext: &[u8],
+    workspace_id: &str,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    resolution_fingerprint: &str,
+) -> Result<zeroize::Zeroizing<[u8; ENCRYPTION_SEED_BYTES]>, StagingError> {
+    if plaintext.len() != 1 + ENCRYPTION_SEED_BYTES + 32 || plaintext[0] != SEED_PAYLOAD_VERSION {
+        return Err(StagingError::Crypto(
+            "invalid encryption seed payload".to_string(),
+        ));
+    }
+    let mut raw = [0u8; ENCRYPTION_SEED_BYTES];
+    raw.copy_from_slice(&plaintext[1..1 + ENCRYPTION_SEED_BYTES]);
+    let seed = zeroize::Zeroizing::new(raw);
+    let expected =
+        seed_binding_digest(workspace_id, bucket, key, upload_id, resolution_fingerprint);
+    if expected.as_slice() != &plaintext[1 + ENCRYPTION_SEED_BYTES..] {
+        return Err(StagingError::Crypto(
+            "encryption seed binding does not match this upload".to_string(),
+        ));
+    }
+    Ok(seed)
+}
+
+/// Derive the per-completion object seed. Retrying the same completion (same
+/// upload seed, same selected parts, same frozen resolution) reproduces the
+/// identical ciphertext; any change in part selection or content changes the
+/// data key and nonce prefix, so a retry can never reuse an AES-GCM nonce
+/// across different plaintexts.
+pub(crate) fn derive_completion_seed(
+    upload_seed: &[u8; ENCRYPTION_SEED_BYTES],
+    selected_parts: &[MultipartPart],
+    resolution_fingerprint: &str,
+) -> zeroize::Zeroizing<[u8; ENCRYPTION_SEED_BYTES]> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let selection: Vec<serde_json::Value> = selected_parts
+        .iter()
+        .map(|part| {
+            serde_json::json!({
+                "checksum_sha256": part.checksum_sha256,
+                "part_number": part.part_number,
+                "size_bytes": part.size_bytes,
+            })
+        })
+        .collect();
+    let selected_digest: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&selection).expect("selection is serializable")).into();
+    let mut info = b"maskura/whole-object-multipart-completion/v1".to_vec();
+    info.extend_from_slice(resolution_fingerprint.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(&selected_digest), upload_seed);
+    let mut seed = [0u8; ENCRYPTION_SEED_BYTES];
+    hk.expand(&info, &mut seed)
+        .expect("32-byte HKDF output is within limits");
+    zeroize::Zeroizing::new(seed)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

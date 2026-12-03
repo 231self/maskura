@@ -727,6 +727,7 @@ async fn router() -> (Router, Arc<AppState>) {
 fn apply_explicit_passthrough(state: &mut AppState) {
     let limits = PipelineLimits::default();
     let resolution = PipelineResolution {
+        scope: maskura_gateway::pipeline::PipelineScope::Normal,
         locator: PipelineLocator {
             revision: "static".to_string(),
             fingerprint: maskura_gateway::pipeline::resolution_fingerprint(
@@ -1335,3 +1336,4 @@ mod s3_metadata;
 mod sigv4;
 mod streaming;
 mod versioning;
+mod whole_object;

@@ -118,6 +118,23 @@ impl ConfiguredPipelineFile {
         buckets.dedup();
         buckets
     }
+
+    /// (bucket, normalized prefix) pairs of every `[[encryption]]` rule.
+    /// Startup rejects overlap with operator byte-preserving scopes (ADR 0039).
+    pub(crate) fn encryption_scopes(&self) -> Vec<(String, String)> {
+        self.file
+            .encryption
+            .iter()
+            .map(|rule| {
+                (
+                    rule.bucket.clone(),
+                    maskura_pipeline_config::normalize_encryption_prefix(
+                        rule.prefix.as_deref().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect()
+    }
 }
 
 impl StatePipelineTemplate {

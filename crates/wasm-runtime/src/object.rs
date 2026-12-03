@@ -76,6 +76,27 @@ impl ObjectFilterEngine {
         )
     }
 
+    /// Compile with the operator's pipeline fuel as the per-call budget and a
+    /// practically-unbounded cumulative budget. Object sessions span many
+    /// bounded calls over multi-MB streams; per-call fuel plus the epoch
+    /// deadline, wall-clock object deadline, guest memory, and host output
+    /// bounds remain the DoS guards, while cumulative fuel would size-limit
+    /// whole objects (AES-GCM in portable Wasm costs hundreds of fuel units
+    /// per byte).
+    pub fn with_pipeline_fuel(
+        component_bytes: &[u8],
+        per_call_fuel: u64,
+    ) -> Result<Self, MaskuraError> {
+        Self::with_limits(
+            component_bytes,
+            RuntimeLimits {
+                cumulative_fuel: u64::MAX / 4,
+                per_call_fuel,
+                ..RuntimeLimits::default()
+            },
+        )
+    }
+
     pub fn with_limits(
         component_bytes: &[u8],
         limits: RuntimeLimits,

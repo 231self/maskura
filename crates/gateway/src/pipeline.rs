@@ -60,10 +60,47 @@ pub struct PipelineStep {
     /// grants individual fields to this exact step.
     #[serde(default)]
     pub sensitive_grant: maskura_wasm_runtime::SensitiveGrant,
+    /// Wasm world the component must implement. The transformer default is
+    /// omitted from serialization so every pre-object-world snapshot and
+    /// fingerprint stays byte-for-byte identical.
+    #[serde(
+        default = "default_pipeline_world",
+        skip_serializing_if = "is_transformer_world"
+    )]
+    pub world: String,
 }
+
+fn is_transformer_world(world: &String) -> bool {
+    world == crate::plugin_registry::TRANSFORMER_WORLD
+}
+
+fn default_pipeline_world() -> String {
+    crate::plugin_registry::TRANSFORMER_WORLD.to_string()
+}
+
+/// Canonical world a step runs on when `world` is absent (all persisted
+/// pre-object resolutions) or explicitly set to this value.
+pub const DEFAULT_PIPELINE_WORLD: &str = crate::plugin_registry::TRANSFORMER_WORLD;
 
 const fn enabled_by_default() -> bool {
     true
+}
+
+/// Execution scope of a resolved pipeline. `Normal` is the historical
+/// record-oriented pipeline; `Encrypted` selects the whole-object encryption
+/// contract (write: exactly one object-transformer step; read: explicit raw
+/// passthrough). The default is omitted from serialization so pre-scope
+/// snapshots and fingerprints stay byte-for-byte identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineScope {
+    #[default]
+    Normal,
+    Encrypted,
+}
+
+fn is_normal_scope(scope: &PipelineScope) -> bool {
+    *scope == PipelineScope::Normal
 }
 
 /// Fully-resolved, immutable pipeline for one workspace/bucket/direction.
@@ -80,6 +117,9 @@ pub struct PipelineResolution {
     #[serde(default)]
     pub explicit_passthrough: bool,
     pub limits: PipelineLimits,
+    /// Resolution scope. Only key-aware resolvers may produce `Encrypted`.
+    #[serde(default, skip_serializing_if = "is_normal_scope")]
+    pub scope: PipelineScope,
 }
 
 #[derive(serde::Deserialize)]
@@ -91,6 +131,8 @@ struct PersistedPipelineResolution {
     #[serde(default)]
     explicit_passthrough: bool,
     limits: PipelineLimits,
+    #[serde(default)]
+    scope: PipelineScope,
 }
 
 #[derive(serde::Deserialize)]
@@ -107,6 +149,8 @@ struct PersistedPipelineStep {
     capabilities: PluginCapabilities,
     #[serde(default)]
     sensitive_grant: Option<maskura_wasm_runtime::SensitiveGrant>,
+    #[serde(default = "default_pipeline_world")]
+    world: String,
 }
 
 impl<'de> serde::Deserialize<'de> for PipelineResolution {
@@ -133,18 +177,21 @@ impl<'de> serde::Deserialize<'de> for PipelineResolution {
                     } else {
                         maskura_wasm_runtime::SensitiveGrant::NONE
                     }),
+                    world: step.world,
                 })
                 .collect(),
             policy_generation: persisted.policy_generation,
             explicit_passthrough: persisted.explicit_passthrough,
             limits: persisted.limits,
+            scope: persisted.scope,
         })
     }
 }
 
 impl PipelineResolution {
     /// Verify persisted or externally resolved policy against the canonical
-    /// public fingerprint for this request direction.
+    /// public fingerprint for this request direction. Also validates the
+    /// scope resolution shape before trusting the digest.
     pub fn verify_fingerprint(&self, direction: PipelineDirection) -> Result<(), MaskuraError> {
         if self
             .locator
@@ -159,14 +206,27 @@ impl PipelineResolution {
                 "invalid frozen assignment identity",
             ));
         }
-        let recomputed = resolution_fingerprint_with_assignment(
-            direction,
-            &self.steps,
-            self.explicit_passthrough,
-            self.limits,
-            self.policy_generation,
-            self.locator.assignment_id.as_deref(),
-        );
+        self.verify_shape(direction)?;
+        let recomputed = match self.scope {
+            PipelineScope::Normal => resolution_fingerprint_with_assignment(
+                direction,
+                &self.steps,
+                self.explicit_passthrough,
+                self.limits,
+                self.policy_generation,
+                self.locator.assignment_id.as_deref(),
+            ),
+            PipelineScope::Encrypted => resolution_fingerprint_scoped(
+                direction,
+                &self.locator.revision,
+                &self.steps,
+                self.explicit_passthrough,
+                self.limits,
+                self.policy_generation,
+                self.locator.assignment_id.as_deref(),
+                self.scope,
+            ),
+        };
         if recomputed != self.locator.fingerprint {
             return Err(MaskuraError::new(
                 codes::CONFIG_INVALID,
@@ -175,6 +235,96 @@ impl PipelineResolution {
         }
         Ok(())
     }
+
+    /// Scope resolution shape rules. `normal` resolutions run only on the
+    /// transformer world; `encrypted` resolutions are strict: exactly one
+    /// enabled object-transformer step for writes (with a valid encryption
+    /// config and an entropy-seed-only grant), empty explicit passthrough
+    /// for reads.
+    fn verify_shape(&self, direction: PipelineDirection) -> Result<(), MaskuraError> {
+        match self.scope {
+            PipelineScope::Normal => {
+                if self
+                    .steps
+                    .iter()
+                    .any(|step| step.world != crate::plugin_registry::TRANSFORMER_WORLD)
+                {
+                    return Err(MaskuraError::new(
+                        codes::CONFIG_INVALID,
+                        "normal resolutions must use the transformer world",
+                    ));
+                }
+                Ok(())
+            }
+            PipelineScope::Encrypted => match direction {
+                PipelineDirection::Write => {
+                    let [step] = self.steps.as_slice() else {
+                        return Err(MaskuraError::new(
+                            codes::CONFIG_INVALID,
+                            "encrypted write resolutions carry exactly one object step",
+                        ));
+                    };
+                    if !step.enabled
+                        || step.world != crate::plugin_registry::OBJECT_WORLD
+                        || self.explicit_passthrough
+                    {
+                        return Err(MaskuraError::new(
+                            codes::CONFIG_INVALID,
+                            "encrypted write steps must be one enabled object-world step",
+                        ));
+                    }
+                    let grant = step.sensitive_grant;
+                    if !grant.entropy_seed
+                        || grant.public_key_pem
+                        || grant.stable_key
+                        || grant.stable_fields
+                    {
+                        return Err(MaskuraError::new(
+                            codes::CONFIG_INVALID,
+                            "encrypted write grants must contain only entropy_seed",
+                        ));
+                    }
+                    if !step
+                        .config_json
+                        .as_deref()
+                        .is_some_and(is_encryption_config_json)
+                    {
+                        return Err(MaskuraError::new(
+                            codes::CONFIG_INVALID,
+                            "encrypted write steps require a canonical encryption config",
+                        ));
+                    }
+                    Ok(())
+                }
+                PipelineDirection::Read => {
+                    if !self.steps.is_empty() || !self.explicit_passthrough {
+                        return Err(MaskuraError::new(
+                            codes::CONFIG_INVALID,
+                            "encrypted read resolutions are explicit raw passthrough",
+                        ));
+                    }
+                    Ok(())
+                }
+            },
+        }
+    }
+}
+
+/// Strict canonical encryption config shape: exactly the keys
+/// `chunk_size`, `key_id`, and `public_key`.
+fn is_encryption_config_json(config_json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(config_json) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys == ["chunk_size", "key_id", "public_key"]
+        && object["key_id"].is_string()
+        && object["public_key"].is_string()
+        && object["chunk_size"].as_u64().is_some_and(|value| value > 0)
 }
 
 /// Resolves the effective pipeline for a workspace + exact bucket + direction.
@@ -280,6 +430,7 @@ impl PipelineResolver for LocalAppliancePipelineResolver {
             policy_generation: None,
             explicit_passthrough: true,
             limits,
+            scope: PipelineScope::Normal,
         })
     }
 }
@@ -303,6 +454,7 @@ impl StaticPipelineResolver {
                 // Preserve the historical self-hosted contract explicitly;
                 // hosted resolutions default to no sensitive grants.
                 sensitive_grant: maskura_wasm_runtime::SensitiveGrant::ALL,
+                world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             })
             .collect();
         if steps.is_empty() && matches!(direction, PipelineDirection::Read) {
@@ -324,6 +476,7 @@ impl StaticPipelineResolver {
             policy_generation: None,
             explicit_passthrough,
             limits,
+            scope: PipelineScope::Normal,
         })
     }
 }
@@ -407,6 +560,50 @@ pub fn resolution_fingerprint_with_assignment(
     let canonical = serde_json::json!({
         "fingerprint_version": 2,
         "direction": format!("{direction:?}").to_ascii_lowercase(),
+        "steps": steps,
+        "explicit_passthrough": explicit_passthrough,
+        "limits": limits,
+        "policy_generation": policy_generation,
+        "assignment_id": assignment_id,
+    });
+    let encoded = serde_json::to_vec(&canonical)
+        .expect("canonical fingerprint encoding is always serializable");
+    hex::encode(Sha256::digest(&encoded))
+}
+
+/// Scope-aware fingerprint creation. `normal` delegates to the historical
+/// byte contract exactly (preserving every static, hosted generation, and
+/// hosted assignment fingerprint). `encrypted` is versioned and binds the
+/// locator revision, scope, direction, limits, and ordered steps, so an
+/// encrypted write pins plugin hash, world, config, key ID, public key, and
+/// chunk size, while an encrypted read pins the encrypted scope, limits, and
+/// signed revision.
+#[allow(clippy::too_many_arguments)]
+pub fn resolution_fingerprint_scoped(
+    direction: PipelineDirection,
+    revision: &str,
+    steps: &[PipelineStep],
+    explicit_passthrough: bool,
+    limits: PipelineLimits,
+    policy_generation: Option<u64>,
+    assignment_id: Option<&str>,
+    scope: PipelineScope,
+) -> String {
+    if scope == PipelineScope::Normal {
+        return resolution_fingerprint_with_assignment(
+            direction,
+            steps,
+            explicit_passthrough,
+            limits,
+            policy_generation,
+            assignment_id,
+        );
+    }
+    let canonical = serde_json::json!({
+        "fingerprint_version": 1,
+        "scope": "encrypted",
+        "direction": format!("{direction:?}").to_ascii_lowercase(),
+        "revision": revision,
         "steps": steps,
         "explicit_passthrough": explicit_passthrough,
         "limits": limits,
@@ -548,6 +745,7 @@ mod tests {
     #[test]
     fn component_evidence_has_explicit_count_and_order_independent_digest() {
         let step = |hash: &str| PipelineStep {
+            world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             component_hash: hash.to_string(),
             plugin_version_id: None,
             enabled: true,
@@ -573,6 +771,7 @@ mod tests {
             config_json: None,
             capabilities: PluginCapabilities::default(),
             sensitive_grant: maskura_wasm_runtime::SensitiveGrant::NONE,
+            world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
         };
         let limits = PipelineLimits::default();
         let first = resolution_fingerprint(
@@ -691,6 +890,217 @@ mod tests {
         assert!(second.verify_fingerprint(PipelineDirection::Write).is_err());
     }
 
+    fn encrypted_step() -> PipelineStep {
+        PipelineStep {
+            component_hash: "e".repeat(64),
+            plugin_version_id: None,
+            enabled: true,
+            version: Some("1.0.0".to_string()),
+            config_json: Some(
+                r#"{"chunk_size":1048576,"key_id":"team-2026-01","public_key":"-----BEGIN MASKURA HYBRID PUBLIC KEY-----\nAAAA\n-----END MASKURA HYBRID PUBLIC KEY-----"}"#
+                    .to_string(),
+            ),
+            capabilities: PluginCapabilities::default(),
+            sensitive_grant: maskura_wasm_runtime::SensitiveGrant {
+                entropy_seed: true,
+                ..maskura_wasm_runtime::SensitiveGrant::NONE
+            },
+            world: crate::plugin_registry::OBJECT_WORLD.to_string(),
+        }
+    }
+
+    fn encrypted_write(revision: &str) -> PipelineResolution {
+        let steps = vec![encrypted_step()];
+        let limits = PipelineLimits::default();
+        let fingerprint = resolution_fingerprint_scoped(
+            PipelineDirection::Write,
+            revision,
+            &steps,
+            false,
+            limits,
+            None,
+            None,
+            PipelineScope::Encrypted,
+        );
+        PipelineResolution {
+            locator: PipelineLocator {
+                revision: revision.to_string(),
+                fingerprint,
+                assignment_id: None,
+            },
+            steps,
+            policy_generation: None,
+            explicit_passthrough: false,
+            limits,
+            scope: PipelineScope::Encrypted,
+        }
+    }
+
+    #[test]
+    fn encrypted_resolutions_verify_and_are_direction_bounded() {
+        let write = encrypted_write("enc-revision");
+        write.verify_fingerprint(PipelineDirection::Write).unwrap();
+        // The direction is part of the scope digest.
+        assert!(write.verify_fingerprint(PipelineDirection::Read).is_err());
+
+        let read = {
+            let limits = PipelineLimits::default();
+            let fingerprint = resolution_fingerprint_scoped(
+                PipelineDirection::Read,
+                "enc-revision",
+                &[],
+                true,
+                limits,
+                None,
+                None,
+                PipelineScope::Encrypted,
+            );
+            PipelineResolution {
+                locator: PipelineLocator {
+                    revision: "enc-revision".to_string(),
+                    fingerprint,
+                    assignment_id: None,
+                },
+                steps: Vec::new(),
+                policy_generation: None,
+                explicit_passthrough: true,
+                limits,
+                scope: PipelineScope::Encrypted,
+            }
+        };
+        read.verify_fingerprint(PipelineDirection::Read).unwrap();
+    }
+
+    #[test]
+    fn encrypted_shape_violations_fail_before_digest() {
+        let cases: Vec<(&str, PipelineResolution)> = vec![
+            ("two steps", {
+                let mut r = encrypted_write("r");
+                r.steps.push(encrypted_step());
+                r
+            }),
+            ("transformer world", {
+                let mut r = encrypted_write("r");
+                r.steps[0].world = crate::plugin_registry::TRANSFORMER_WORLD.to_string();
+                r
+            }),
+            ("extra grant", {
+                let mut r = encrypted_write("r");
+                r.steps[0].sensitive_grant.public_key_pem = true;
+                r
+            }),
+            ("no config", {
+                let mut r = encrypted_write("r");
+                r.steps[0].config_json = None;
+                r
+            }),
+            ("junk config", {
+                let mut r = encrypted_write("r");
+                r.steps[0].config_json = Some(r#"{"a":1}"#.to_string());
+                r
+            }),
+            ("passthrough flag", {
+                let mut r = encrypted_write("r");
+                r.explicit_passthrough = true;
+                r
+            }),
+        ];
+        for (label, resolution) in cases {
+            let error = resolution
+                .verify_fingerprint(PipelineDirection::Write)
+                .expect_err(&format!("{label}: encrypted shape must fail"));
+            assert_eq!(error.code(), codes::CONFIG_INVALID, "{label}");
+        }
+    }
+
+    #[test]
+    fn normal_resolutions_reject_object_steps_and_scope_digests_differ() {
+        let steps = vec![encrypted_step()];
+        let limits = PipelineLimits::default();
+        let fingerprint = resolution_fingerprint(PipelineDirection::Write, &steps, false, limits);
+        let normal_with_object = PipelineResolution {
+            locator: PipelineLocator {
+                revision: "static".to_string(),
+                fingerprint: fingerprint.clone(),
+                assignment_id: None,
+            },
+            steps: steps.clone(),
+            policy_generation: None,
+            explicit_passthrough: false,
+            limits,
+            scope: PipelineScope::Normal,
+        };
+        assert_eq!(
+            normal_with_object
+                .verify_fingerprint(PipelineDirection::Write)
+                .expect_err("normal scope must reject object steps")
+                .code(),
+            codes::CONFIG_INVALID
+        );
+        // Same inputs, different scope: digests must not collide.
+        let scoped = resolution_fingerprint_scoped(
+            PipelineDirection::Write,
+            "r",
+            &steps,
+            false,
+            limits,
+            None,
+            None,
+            PipelineScope::Encrypted,
+        );
+        assert_ne!(fingerprint, scoped);
+    }
+
+    #[test]
+    fn normal_serialization_omits_scope_and_world_defaults() {
+        let step = PipelineStep {
+            component_hash: "a".repeat(64),
+            plugin_version_id: None,
+            enabled: true,
+            version: None,
+            config_json: None,
+            capabilities: PluginCapabilities::default(),
+            sensitive_grant: maskura_wasm_runtime::SensitiveGrant::NONE,
+            world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
+        };
+        let json = serde_json::to_string(&step).unwrap();
+        assert!(!json.contains("world"), "{json}");
+        let resolution = PipelineResolution {
+            locator: PipelineLocator {
+                revision: "static".to_string(),
+                fingerprint: "x".to_string(),
+                assignment_id: None,
+            },
+            steps: vec![step],
+            policy_generation: None,
+            explicit_passthrough: false,
+            limits: PipelineLimits::default(),
+            scope: PipelineScope::Normal,
+        };
+        let json = serde_json::to_string(&resolution).unwrap();
+        assert!(!json.contains("scope"), "{json}");
+        let back: PipelineResolution = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.scope, PipelineScope::Normal);
+        assert_eq!(
+            back.steps[0].world,
+            crate::plugin_registry::TRANSFORMER_WORLD
+        );
+    }
+
+    #[test]
+    fn encrypted_resolution_round_trips_persisted_form() {
+        let write = encrypted_write("enc-revision");
+        let json = serde_json::to_string(&write).unwrap();
+        assert!(json.contains(r#""scope":"encrypted""#), "{json}");
+        assert!(
+            json.contains(r#""world":"maskura:plugin/object-transformer@0.1.0""#),
+            "{json}"
+        );
+        let back: PipelineResolution = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, write);
+        back.verify_fingerprint(PipelineDirection::Write).unwrap();
+    }
+
     #[test]
     fn pre_assignment_hosted_snapshots_keep_their_fingerprint() {
         // Fabricate the legacy pre-assignment hosted shape directly: an empty
@@ -708,6 +1118,7 @@ mod tests {
             policy_generation: Some(5),
             explicit_passthrough: true,
             limits: PipelineLimits::default(),
+            scope: PipelineScope::Normal,
         };
         legacy.locator.fingerprint = resolution_fingerprint_with_generation(
             PipelineDirection::Read,

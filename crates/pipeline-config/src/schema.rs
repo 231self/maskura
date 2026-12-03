@@ -49,6 +49,12 @@ pub struct PipelineFile {
     /// parsing or verifying this file does not enforce these bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicySection>,
+    /// Whole-object encryption rules. Matching writes must encrypt through
+    /// the pinned object-transformer plugin with the named recipient key;
+    /// matching reads serve raw ciphertext. Absence (the default) keeps every
+    /// existing file byte-identical in canonical form and revision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encryption: Vec<EncryptionRule>,
     /// Versioned export identity: `slug:version` ↔ component digests. Names
     /// are display; digests are the signed identity. Old readers reject files
     /// that carry the section (fail closed); policy-aware readers must
@@ -140,6 +146,178 @@ pub fn config_hash_of(config_json: &str) -> String {
 /// Identity config digest for one step; `None` when the step has no config.
 pub fn step_config_hash(step: &StepDef) -> Result<Option<String>, ConfigError> {
     Ok(step.config_json()?.map(|json| config_hash_of(&json)))
+}
+
+/// Default whole-object chunk size: 1 MiB.
+pub const DEFAULT_ENCRYPTION_CHUNK_SIZE: u32 = 1024 * 1024;
+pub const MIN_ENCRYPTION_CHUNK_SIZE: u32 = 64 * 1024;
+pub const MAX_ENCRYPTION_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+pub const MIN_ENCRYPTION_KEY_ID_BYTES: usize = 1;
+pub const MAX_ENCRYPTION_KEY_ID_BYTES: usize = 128;
+pub const HYBRID_PUBLIC_KEY_PEM_MARKER: &str = "-----BEGIN MASKURA HYBRID PUBLIC KEY-----";
+pub const HYBRID_PUBLIC_KEY_PEM_END: &str = "-----END MASKURA HYBRID PUBLIC KEY-----";
+
+/// One signed whole-object encryption rule: a bucket (optionally scoped by
+/// workspace and key prefix) that must store every new object through the
+/// pinned object-transformer plugin toward the named recipient key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionRule {
+    /// Exact workspace ID. Absent means the rule is global: every workspace
+    /// in a self-hosted deployment. Hosted integrations must scope rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub bucket: String,
+    /// Segment-aligned key prefix. `exports` and `exports/` normalize to
+    /// `exports/`; absent or empty covers the whole bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Exactly pinned object-transformer plugin reference.
+    pub plugin: PluginRef,
+    pub key_id: String,
+    /// `MASKURA HYBRID PUBLIC KEY` PEM block.
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u32>,
+}
+
+impl EncryptionRule {
+    pub fn normalized_prefix(&self) -> String {
+        normalize_encryption_prefix(self.prefix.as_deref().unwrap_or_default())
+    }
+
+    pub fn effective_chunk_size(&self) -> Result<u32, ConfigError> {
+        let chunk = self.chunk_size.unwrap_or(DEFAULT_ENCRYPTION_CHUNK_SIZE);
+        if !(MIN_ENCRYPTION_CHUNK_SIZE..=MAX_ENCRYPTION_CHUNK_SIZE).contains(&chunk) {
+            return Err(ConfigError::invalid(format!(
+                "encryption chunk_size {chunk} is outside {}-{MAX_ENCRYPTION_CHUNK_SIZE}",
+                MIN_ENCRYPTION_CHUNK_SIZE
+            )));
+        }
+        Ok(chunk)
+    }
+
+    /// The canonical encryption config JSON delivered to the plugin step and
+    /// hashed for identity `config_hash`: sorted keys `chunk_size`, `key_id`,
+    /// `public_key` (trimmed PEM).
+    pub fn canonical_config_json(&self) -> Result<String, ConfigError> {
+        let value = serde_json::json!({
+            "chunk_size": self.effective_chunk_size()?,
+            "key_id": self.key_id,
+            "public_key": self.public_key.trim(),
+        });
+        serde_json::to_string(&value).map_err(|error| {
+            ConfigError::invalid(format!("cannot render encryption config: {error}"))
+        })
+    }
+
+    pub fn matches(&self, workspace_id: &str, bucket: &str, key: &str) -> bool {
+        self.bucket == bucket
+            && self
+                .workspace
+                .as_deref()
+                .is_none_or(|workspace| workspace == workspace_id)
+            && prefix_matches(&self.normalized_prefix(), key)
+    }
+
+    pub fn is_workspace_specific(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    fn validate(&self, label: &str) -> Result<(), ConfigError> {
+        if let Some(workspace) = &self.workspace
+            && workspace.trim().is_empty()
+        {
+            return Err(ConfigError::invalid(format!(
+                "{label} workspace must not be empty"
+            )));
+        }
+        if self.bucket.is_empty()
+            || self.bucket.contains('/')
+            || self
+                .bucket
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ConfigError::invalid(format!(
+                "{label} bucket {:#?} is not a valid bucket name",
+                self.bucket
+            )));
+        }
+        if let Some(prefix) = &self.prefix {
+            if prefix.starts_with('/') || prefix.contains("//") || prefix.contains("..") {
+                return Err(ConfigError::invalid(format!(
+                    "{label} prefix {prefix:?} is not a normalized key prefix"
+                )));
+            }
+            if prefix.chars().any(char::is_control) {
+                return Err(ConfigError::invalid(format!(
+                    "{label} prefix contains control characters"
+                )));
+            }
+        }
+        if !self.plugin.is_exactly_pinned() {
+            return Err(ConfigError::invalid(format!(
+                "{label} plugin {} must pin an exact version",
+                self.plugin
+            )));
+        }
+        let key_id_bytes = self.key_id.as_bytes();
+        if key_id_bytes.len() < MIN_ENCRYPTION_KEY_ID_BYTES
+            || key_id_bytes.len() > MAX_ENCRYPTION_KEY_ID_BYTES
+            || key_id_bytes
+                .iter()
+                .any(|byte| *byte < 0x20 || *byte == 0x7f)
+        {
+            return Err(ConfigError::invalid(format!(
+                "{label} key_id must be 1-{MAX_ENCRYPTION_KEY_ID_BYTES} UTF-8 bytes without control characters"
+            )));
+        }
+        let pem = self.public_key.trim();
+        let without_markers = pem
+            .strip_prefix(HYBRID_PUBLIC_KEY_PEM_MARKER)
+            .and_then(|rest| rest.strip_suffix(HYBRID_PUBLIC_KEY_PEM_END))
+            .ok_or_else(|| {
+                ConfigError::invalid(format!(
+                    "{label} public_key must be a MASKURA HYBRID PUBLIC KEY PEM block"
+                ))
+            })?;
+        let compact: String = without_markers
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if compact.is_empty()
+            || !compact
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+        {
+            return Err(ConfigError::invalid(format!(
+                "{label} public_key PEM carries no valid base64 body"
+            )));
+        }
+        self.effective_chunk_size()?;
+        Ok(())
+    }
+}
+
+/// Normalize a key prefix to segment-aligned form (`""` or `prefix/`).
+pub fn normalize_encryption_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("{trimmed}/")
+}
+
+fn prefix_matches(normalized: &str, key: &str) -> bool {
+    if normalized.is_empty() {
+        return true;
+    }
+    key == normalized.trim_end_matches('/') || key.starts_with(normalized)
 }
 
 /// A workspace scope: default direction chains plus per-bucket overrides.
@@ -249,6 +427,29 @@ impl PipelineFile {
         if let Some(policy) = &self.policy {
             policy.validate()?;
         }
+        for (index, rule) in self.encryption.iter().enumerate() {
+            rule.validate(&format!("encryption[{index}]"))?;
+        }
+        let mut seen_scopes: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for rule in &self.encryption {
+            let scope = (
+                rule.workspace.clone().unwrap_or_default(),
+                rule.bucket.clone(),
+                rule.normalized_prefix(),
+            );
+            if !seen_scopes.insert(scope.clone()) {
+                return Err(ConfigError::invalid(format!(
+                    "duplicate encryption rule for workspace {:?} bucket {} prefix {:?}",
+                    if scope.0.is_empty() {
+                        None
+                    } else {
+                        Some(scope.0.as_str())
+                    },
+                    scope.1,
+                    scope.2
+                )));
+            }
+        }
         if let Some(identity) = &self.identity {
             identity.validate()?;
             let mut used = BTreeSet::new();
@@ -266,6 +467,29 @@ impl PipelineFile {
                 })?;
                 if let Some(expected) = &entry.config_hash
                     && step_config_hash(step)?.as_deref() != Some(expected)
+                {
+                    return Err(ConfigError::invalid(format!(
+                        "{label} uses plugin {plugin} with a mismatched identity config_hash"
+                    )));
+                }
+                used.insert(plugin);
+            }
+            for (index, rule) in self.encryption.iter().enumerate() {
+                let label = format!("encryption[{index}]");
+                let plugin = String::from(rule.plugin.clone());
+                if !rule.plugin.is_exactly_pinned() {
+                    return Err(ConfigError::invalid(format!(
+                        "{label} uses unpinned plugin {plugin}; identity requires exact versions"
+                    )));
+                }
+                let entry = identity.get(&rule.plugin).ok_or_else(|| {
+                    ConfigError::invalid(format!(
+                        "{label} uses plugin {plugin} with no identity entry"
+                    ))
+                })?;
+                let actual = config_hash_of(&rule.canonical_config_json()?);
+                if let Some(pinned) = &entry.config_hash
+                    && *pinned != actual
                 {
                     return Err(ConfigError::invalid(format!(
                         "{label} uses plugin {plugin} with a mismatched identity config_hash"
@@ -390,6 +614,45 @@ impl PipelineFile {
             Direction::Write => self.write.as_ref(),
             Direction::Read => self.read.as_ref(),
         }
+    }
+
+    /// Deterministic encryption rule selection: longest normalized prefix
+    /// wins; at equal length an exact-workspace rule wins over a global rule;
+    /// any remaining tie is an ambiguity error (callers must fail closed).
+    pub fn select_encryption(
+        &self,
+        workspace_id: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<&EncryptionRule>, ConfigError> {
+        let mut best: Option<&EncryptionRule> = None;
+        for rule in self
+            .encryption
+            .iter()
+            .filter(|rule| rule.matches(workspace_id, bucket, key))
+        {
+            let Some(current) = best else {
+                best = Some(rule);
+                continue;
+            };
+            let new_len = rule.normalized_prefix().len();
+            let current_len = current.normalized_prefix().len();
+            if new_len > current_len {
+                best = Some(rule);
+                continue;
+            }
+            if new_len < current_len {
+                continue;
+            }
+            if rule.is_workspace_specific() && !current.is_workspace_specific() {
+                best = Some(rule);
+            } else if rule.is_workspace_specific() == current.is_workspace_specific() {
+                return Err(ConfigError::invalid(format!(
+                    "ambiguous encryption rules match workspace {workspace_id:?} bucket {bucket:?} key {key:?}"
+                )));
+            }
+        }
+        Ok(best)
     }
 }
 
@@ -949,5 +1212,275 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         file.identity.as_mut().unwrap().components[0].sha256 = "a".repeat(64);
         assert_ne!(file.revision().unwrap(), original);
         assert!(file.verify(&roots).is_err());
+    }
+}
+
+#[cfg(test)]
+mod encryption_tests {
+    use super::*;
+
+    const PEM: &str = "-----BEGIN MASKURA HYBRID PUBLIC KEY-----\nYWJjZGVmZ2hpamtsbW5vcHFyc3R1\ndnZ3eHl6MTIzNA==\n-----END MASKURA HYBRID PUBLIC KEY-----";
+
+    fn base(extra: &str) -> String {
+        format!(
+            r#"schema_version = 1
+signer_id = "acme-prod"
+
+[write]
+[[write.steps]]
+plugin = "pii-default:1.0.0"
+
+[read]
+explicit_passthrough = true
+{extra}"#
+        )
+    }
+
+    fn rule(workspace: &str, prefix: &str, key_id: &str) -> String {
+        format!(
+            r#"
+[[encryption]]
+bucket = "customer-data"
+{workspace}prefix = "{prefix}"
+plugin = "whole-object-encrypt:1.0.0"
+key_id = "{key_id}"
+public_key = """{PEM}"""
+chunk_size = 1048576
+"#
+        )
+    }
+
+    #[test]
+    fn absent_encryption_keeps_historical_canonical_form() {
+        let file = PipelineFile::from_toml_str(&base("")).unwrap();
+        assert!(file.encryption.is_empty());
+        let rendered = file.to_toml_string().unwrap();
+        assert!(!rendered.contains("encryption"));
+        let reparsed = PipelineFile::from_toml_str(&rendered).unwrap();
+        assert_eq!(file.revision().unwrap(), reparsed.revision().unwrap());
+    }
+
+    #[test]
+    fn rules_parse_round_trip_and_change_revision() {
+        let file = PipelineFile::from_toml_str(&base(&rule("", "exports/", "k1"))).unwrap();
+        assert_eq!(file.encryption.len(), 1);
+        let rendered = file.to_toml_string().unwrap();
+        let reparsed = PipelineFile::from_toml_str(&rendered).unwrap();
+        assert_eq!(file.encryption, reparsed.encryption);
+        let without = PipelineFile::from_toml_str(&base("")).unwrap();
+        assert_ne!(file.revision().unwrap(), without.revision().unwrap());
+    }
+
+    #[test]
+    fn prefix_normalization_and_matching() {
+        assert_eq!(normalize_encryption_prefix("exports"), "exports/");
+        assert_eq!(normalize_encryption_prefix("exports/"), "exports/");
+        assert_eq!(normalize_encryption_prefix(""), "");
+        assert_eq!(normalize_encryption_prefix("/"), "");
+        let file = PipelineFile::from_toml_str(&base(&rule("", "exports", "k1"))).unwrap();
+        let selected = &file.encryption[0];
+        assert!(selected.matches("ws", "customer-data", "exports"));
+        assert!(selected.matches("ws", "customer-data", "exports/a.json"));
+        assert!(!selected.matches("ws", "customer-data", "exports-old/a.json"));
+        assert!(!selected.matches("ws", "other-bucket", "exports/a"));
+        // The rule is global: every workspace matches.
+        assert!(selected.matches("ws2", "customer-data", "exports/a"));
+        let global = PipelineFile::from_toml_str(&base(&rule("", "", "k1"))).unwrap();
+        assert!(global.encryption[0].matches("any", "customer-data", "anything"));
+    }
+
+    #[test]
+    fn selection_is_longest_prefix_then_workspace_then_ambiguous() {
+        let source = format!(
+            "{}{}",
+            rule("", "exports/", "bucket-wide"),
+            rule("workspace = \"ws-1\"\n", "exports/secrets/", "deep"),
+        );
+        let file = PipelineFile::from_toml_str(&base(&source)).unwrap();
+        let chosen = file
+            .select_encryption("ws-1", "customer-data", "exports/secrets/s.csv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.key_id, "deep");
+        let shallow = file
+            .select_encryption("ws-1", "customer-data", "exports/other.csv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(shallow.key_id, "bucket-wide");
+        let none = file
+            .select_encryption("ws-1", "customer-data", "plain.csv")
+            .unwrap();
+        assert!(none.is_none());
+        // Equal prefix length: exact workspace beats global.
+        let tie = format!(
+            "{}{}",
+            rule("", "", "global"),
+            rule("workspace = \"ws-2\"\n", "", "scoped"),
+        );
+        let file = PipelineFile::from_toml_str(&base(&tie)).unwrap();
+        let chosen = file
+            .select_encryption("ws-2", "customer-data", "k")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.key_id, "scoped");
+        let other = file
+            .select_encryption("ws-9", "customer-data", "k")
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.key_id, "global");
+        // Same-scope equal-prefix rules are duplicates (rejected at validate).
+        let duplicate = format!("{}{}", rule("", "", "first"), rule("", "", "second"),);
+        let error = PipelineFile::from_toml_str(&base(&duplicate)).unwrap_err();
+        assert!(error.to_string().contains("duplicate encryption rule"));
+    }
+
+    #[test]
+    fn validation_matrix_fails_closed() {
+        for (label, source) in [
+            (
+                "unpinned plugin",
+                rule("", "exports/", "k1")
+                    .replace("whole-object-encrypt:1.0.0", "whole-object-encrypt"),
+            ),
+            (
+                "chunk too small",
+                rule("", "exports/", "k1").replace("1048576", "4096"),
+            ),
+            (
+                "chunk too large",
+                rule("", "exports/", "k1").replace("1048576", "8388608"),
+            ),
+            ("bad prefix", rule("", "/leading", "k1")),
+            (
+                "bad bucket",
+                rule("", "exports/", "k1").replace("customer-data", "two/slash"),
+            ),
+            ("empty key id", rule("", "exports/", "")),
+            (
+                "bad PEM",
+                rule("", "exports/", "k1").replace(PEM, "not-a-pem"),
+            ),
+        ] {
+            let error = PipelineFile::from_toml_str(&base(&source)).unwrap_err_or_report(label);
+            let _ = error;
+        }
+        // key_id over 128 bytes.
+        let long = "x".repeat(129);
+        let source = rule("", "exports/", &long);
+        assert!(PipelineFile::from_toml_str(&base(&source)).is_err());
+        // control character key id.
+        let control = rule("", "exports/", "bad\nid");
+        assert!(PipelineFile::from_toml_str(&base(&control)).is_err());
+    }
+
+    trait UnwrapOrReport {
+        fn unwrap_err_or_report(self, label: &str) -> ConfigError;
+    }
+    impl UnwrapOrReport for Result<PipelineFile, ConfigError> {
+        fn unwrap_err_or_report(self, label: &str) -> ConfigError {
+            match self {
+                Err(error) => error,
+                Ok(_) => panic!("{label}: expected validation failure"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_fields_and_toml_shape_are_rejected() {
+        let source = rule("", "exports/", "k1") + "extra = true\n";
+        assert!(PipelineFile::from_toml_str(&base(&source)).is_err());
+    }
+
+    #[test]
+    fn canonical_config_json_is_sorted_and_trimmed() {
+        let mut file = PipelineFile::from_toml_str(&base(&rule("", "exports/", "k1"))).unwrap();
+        let canonical = file.encryption[0].canonical_config_json().unwrap();
+        assert_eq!(
+            canonical,
+            serde_json::json!({
+                "chunk_size": 1048576u64,
+                "key_id": "k1",
+                "public_key": PEM,
+            })
+            .to_string()
+        );
+        // Whitespace-padded PEM yields the identical canonical JSON.
+        file.encryption[0].public_key = format!("  \n{PEM}\n  ");
+        assert_eq!(
+            file.encryption[0].canonical_config_json().unwrap(),
+            canonical
+        );
+        // Effective chunk size fills the default.
+        file.encryption[0].chunk_size = None;
+        let with_default = file.encryption[0].canonical_config_json().unwrap();
+        assert!(
+            with_default.contains(&format!("\"chunk_size\":{}", DEFAULT_ENCRYPTION_CHUNK_SIZE))
+        );
+    }
+
+    #[test]
+    fn identity_binds_encryption_rules() {
+        let identity = format!(
+            r#"
+[identity]
+version = 1
+
+[[identity.components]]
+plugin = "pii-default:1.0.0"
+sha256 = "{}"
+
+[[identity.components]]
+plugin = "whole-object-encrypt:1.0.0"
+sha256 = "{}"
+config_hash = "{}"
+"#,
+            "b".repeat(64),
+            "c".repeat(64),
+            config_hash_of(
+                &PipelineFile::from_toml_str(&base(&rule("", "exports/", "k1")))
+                    .unwrap()
+                    .encryption[0]
+                    .canonical_config_json()
+                    .unwrap()
+            )
+        );
+        let file =
+            PipelineFile::from_toml_str(&(base(&rule("", "exports/", "k1")) + &identity)).unwrap();
+        file.validate().unwrap();
+
+        // Encryption plugin missing from identity fails.
+        let stripped = format!(
+            r#"
+[identity]
+version = 1
+
+[[identity.components]]
+plugin = "pii-default:1.0.0"
+sha256 = "{}"
+"#,
+            "b".repeat(64)
+        );
+        let error = PipelineFile::from_toml_str(&(base(&rule("", "exports/", "k1")) + &stripped))
+            .unwrap_err();
+        assert!(error.to_string().contains("no identity entry"), "{error}");
+
+        // Wrong config hash fails.
+        let wrong_hash = identity.replace(
+            &config_hash_of(
+                &PipelineFile::from_toml_str(&base(&rule("", "exports/", "k1")))
+                    .unwrap()
+                    .encryption[0]
+                    .canonical_config_json()
+                    .unwrap(),
+            ),
+            &"f".repeat(64),
+        );
+        let parsed =
+            PipelineFile::from_toml_str(&(base(&rule("", "exports/", "k1")) + &wrong_hash))
+                .unwrap_err();
+        assert!(
+            parsed.to_string().contains("identity config_hash"),
+            "{parsed}"
+        );
     }
 }

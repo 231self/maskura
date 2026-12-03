@@ -340,6 +340,7 @@ pub(crate) async fn streaming_single_put(
         tokio_util::sync::CancellationToken,
     )>,
     precondition: Option<crate::transaction::WritePrecondition>,
+    scope: crate::server::pipeline_scope::RequestScope,
 ) -> Result<
     (
         Auth,
@@ -356,13 +357,23 @@ pub(crate) async fn streaming_single_put(
     // External-catalog storage (ADR 0036): the body is opaque. Neither the
     // content type nor the plugin catalog may select a transform, so every
     // format dispatch below is skipped and the exact bytes are stored.
-    let byte_preserving = byte_preserving_covers_async(
-        state,
-        authentication.auth.workspace_id().as_str(),
-        grant.bucket(),
-        key,
-    )
-    .await;
+    let byte_preserving = scope == crate::server::pipeline_scope::RequestScope::BytePreserving;
+    // ADR 0039: whole-object encryption precedes Iceberg, Lance, Avro, and
+    // record-format dispatch entirely.
+    if scope == crate::server::pipeline_scope::RequestScope::Encrypted {
+        return streaming_encrypted_single_put(
+            state,
+            authentication,
+            backend,
+            usage,
+            snapshot,
+            headers,
+            body,
+            key,
+            precondition,
+        )
+        .await;
+    }
 
     if !byte_preserving
         && authentication.body_verifier.is_none()
@@ -385,6 +396,7 @@ pub(crate) async fn streaming_single_put(
             headers,
             &mut body,
             key,
+            scope,
         )
         .await
     {
@@ -661,6 +673,435 @@ pub(crate) async fn streaming_single_put(
             } else {
                 Err(error)
             }
+        }
+    }
+}
+
+/// Parse the frozen encryption step config (canonical JSON produced by the
+/// signed policy: sorted keys `chunk_size`, `key_id`, `public_key`).
+pub(crate) struct EncryptionStepConfig {
+    pub key_id: String,
+    pub public_key: String,
+    pub chunk_size: u32,
+}
+
+impl EncryptionStepConfig {
+    pub(crate) fn parse(config_json: &str) -> Result<Self, StreamingPutError> {
+        let invalid = || {
+            StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+                maskura_error::codes::CONFIG_INVALID,
+                "encryption step config is invalid",
+            ))
+        };
+        let value: serde_json::Value = serde_json::from_str(config_json).map_err(|_| invalid())?;
+        let object = value.as_object().ok_or_else(invalid)?;
+        if object.len() != 3 {
+            return Err(invalid());
+        }
+        let key_id = object
+            .get("key_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|key_id| {
+                !key_id.is_empty()
+                    && key_id.len() <= 128
+                    && !key_id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+            })
+            .ok_or_else(invalid)?
+            .to_string();
+        let public_key = object
+            .get("public_key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|pem| !pem.trim().is_empty())
+            .ok_or_else(invalid)?
+            .to_string();
+        let chunk_size = object
+            .get("chunk_size")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|chunk| {
+                *chunk >= maskura_object_crypto::envelope::MIN_CHUNK_SIZE
+                    && *chunk <= maskura_object_crypto::envelope::MAX_CHUNK_SIZE
+            })
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            key_id,
+            public_key,
+            chunk_size,
+        })
+    }
+}
+
+/// Validate the plugin-produced envelope header against the frozen config.
+/// AEAD frame verification remains client-side; this is structure only.
+pub(crate) fn validate_encrypted_header(
+    header: &[u8],
+    config: &EncryptionStepConfig,
+    recipient_fingerprint: &[u8; 32],
+) -> Result<(), StreamingPutError> {
+    let invalid = |reason: &str| {
+        StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+            maskura_error::codes::WASM_TRAP,
+            format!("object plugin returned an invalid envelope header: {reason}"),
+        ))
+    };
+    let (parsed, consumed) =
+        maskura_object_crypto::envelope::Header::parse(header).map_err(|_| invalid("parse"))?;
+    if consumed != header.len() {
+        return Err(invalid("header covers fewer bytes than returned"));
+    }
+    if parsed.key_id != config.key_id {
+        return Err(invalid("key id mismatch"));
+    }
+    if parsed.chunk_size != config.chunk_size {
+        return Err(invalid("chunk size mismatch"));
+    }
+    if parsed.public_key_fingerprint != *recipient_fingerprint {
+        return Err(invalid("recipient fingerprint mismatch"));
+    }
+    Ok(())
+}
+
+/// The plugin must emit exactly one final frame from `finish`.
+pub(crate) fn validate_final_frame(frame: &[u8], chunk_size: u32) -> Result<(), StreamingPutError> {
+    let invalid = || {
+        StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+            maskura_error::codes::WASM_TRAP,
+            "object plugin returned an invalid final frame",
+        ))
+    };
+    if frame.len() < 5 {
+        return Err(invalid());
+    }
+    if frame[0] & !0x01 != 0 || frame[0] & 0x01 == 0 {
+        return Err(invalid());
+    }
+    let declared = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+    let maximum = chunk_size as usize + maskura_object_crypto::envelope::TAG_BYTES;
+    if declared < maskura_object_crypto::envelope::TAG_BYTES
+        || declared > maximum
+        || 5 + declared != frame.len()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_encrypted_output(
+    sink: &Arc<tokio::sync::Mutex<Box<dyn ObjectSinkTransaction>>>,
+    hasher: &mut sha2::Sha256,
+    output_bytes: &mut u64,
+    max_output_bytes: u64,
+    bytes: &[u8],
+) -> Result<(), StreamingPutError> {
+    use sha2::Digest as _;
+    *output_bytes = output_bytes
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| {
+            StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+                maskura_error::codes::LIMIT_OUTPUT_BYTES,
+                "encrypted output is too large",
+            ))
+        })?;
+    if *output_bytes > max_output_bytes {
+        return Err(StreamingPutError::Pipeline(
+            maskura_error::MaskuraError::new(
+                maskura_error::codes::LIMIT_OUTPUT_BYTES,
+                "encrypted output exceeds the pipeline output limit",
+            ),
+        ));
+    }
+    hasher.update(bytes);
+    sink.lock()
+        .await
+        .write(bytes::Bytes::copy_from_slice(bytes))
+        .await
+        .map_err(StreamingPutError::from)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn streaming_encrypted_single_put(
+    state: &AppState,
+    authentication: HeaderAuthentication,
+    backend: ResolvedBackend,
+    usage: AuthorizedUsage<'_>,
+    snapshot: PipelineSnapshot,
+    headers: &HeaderMap,
+    mut body: axum::body::Body,
+    key: &str,
+    precondition: Option<crate::transaction::WritePrecondition>,
+) -> Result<
+    (
+        Auth,
+        StoredObjectMeta,
+        u64,
+        u64,
+        Option<crate::control::PipelineEvidence>,
+    ),
+    StreamingPutError,
+> {
+    use http_body_util::BodyExt as _;
+    use sha2::Digest as _;
+    let grant = usage.grant;
+    // (1) Only the transport token aws-chunked is accepted, and only when
+    // the body verifier consumes it. A representation Content-Encoding is
+    // never stored as the ciphertext representation.
+    if let Some(value) = headers.get(header::CONTENT_ENCODING) {
+        let value = value.to_str().map_err(|_| {
+            StreamingPutError::InvalidRequest("invalid Content-Encoding".to_string())
+        })?;
+        if !(value.trim().eq_ignore_ascii_case("aws-chunked")
+            && authentication.body_verifier.is_some())
+        {
+            return Err(StreamingPutError::InvalidRequest(
+                "Content-Encoding is unsupported for whole-object encryption".to_string(),
+            ));
+        }
+    }
+    let config_json = snapshot.encryption_config().ok_or_else(|| {
+        StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+            maskura_error::codes::CONFIG_INVALID,
+            "encrypted request scope without an object snapshot slot",
+        ))
+    })?;
+    let config = EncryptionStepConfig::parse(config_json)?;
+    let recipient =
+        maskura_object_crypto::HybridPublicKey::parse_pem(&config.public_key).map_err(|error| {
+            StreamingPutError::Pipeline(maskura_error::MaskuraError::new(
+                maskura_error::codes::CONFIG_INVALID,
+                format!("encryption recipient key is invalid: {error}"),
+            ))
+        })?;
+    let fingerprint = recipient.fingerprint();
+    // (2) Trusted metadata: octet-stream plus the three gateway markers.
+    let original_content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| {
+            !value.is_empty() && crate::transaction::metadata::is_valid_metadata_value(value)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mut stored = single_put_stored_metadata(headers);
+    stored.representation_headers.clear();
+    stored.user_metadata.insert(
+        "maskura-encryption".to_string(),
+        maskura_object_crypto::envelope::ENCRYPTION_MARKER.to_string(),
+    );
+    stored.user_metadata.insert(
+        "maskura-key-id".to_string(),
+        crate::transaction::metadata::encode_key_id_hex(&config.key_id),
+    );
+    stored.user_metadata.insert(
+        "maskura-original-content-type".to_string(),
+        original_content_type,
+    );
+    stored.encryption_markers = true;
+
+    let sink = begin_streaming_sink(
+        state,
+        backend,
+        AuthorizedOperation {
+            auth: &authentication.auth,
+            grant,
+        },
+        grant.operation_id(),
+        grant.bucket(),
+        key,
+        "application/octet-stream",
+        None,
+        Some(stored),
+        precondition,
+    )
+    .await?;
+    let mut sink_guard = SinkAbortGuard::new(sink);
+    let sink = Arc::clone(&sink_guard.sink);
+    let mut content_md5 =
+        ContentMd5Verifier::from_headers(headers).map_err(StreamingPutError::Integrity)?;
+    let max_output_bytes = snapshot.max_output_bytes();
+
+    let cancellation = trusted_wasm_cancellation();
+    let pipeline_started = std::time::Instant::now();
+    let context = maskura_wasm_runtime::ObjectContext {
+        format: "binary".to_string(),
+        content_type: "application/octet-stream".to_string(),
+        policy_version: 0,
+        operation: maskura_wasm_runtime::ObjectOperation::Write,
+        config_json: None,
+        public_key_pem: None,
+        entropy_seed: rand::random::<[u8; 32]>(),
+    };
+    let started = snapshot
+        .clone()
+        .start_object_session(context, config.chunk_size as usize, cancellation.clone())
+        .await;
+    let (header, object) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            let preserve_reservation =
+                abort_uncommitted_sink(&sink, false, grant.operation_id()).await;
+            sink_guard.disarm();
+            return if preserve_reservation {
+                Err(StreamingPutError::PreserveReservation(Box::new(
+                    error.into(),
+                )))
+            } else {
+                Err(error.into())
+            };
+        }
+    };
+    let mut authentication = Some(authentication);
+    let mut object = Some(object);
+
+    let processing = async {
+        let mut input_bytes = 0_u64;
+        let mut output_bytes = 0_u64;
+        let mut output_hasher = sha2::Sha256::new();
+        validate_encrypted_header(&header, &config, &fingerprint)?;
+        write_encrypted_output(
+            &sink,
+            &mut output_hasher,
+            &mut output_bytes,
+            max_output_bytes,
+            &header,
+        )
+        .await?;
+        loop {
+            let Some(frame) = body
+                .frame()
+                .await
+                .transpose()
+                .map_err(|_| StreamingPutError::Transport)?
+            else {
+                break;
+            };
+            let data = frame.into_data().map_err(|frame| {
+                if frame.into_trailers().is_ok() {
+                    StreamingPutError::Integrity(IntegrityError::Framing(
+                        "HTTP trailers are not valid outside aws-chunked framing",
+                    ))
+                } else {
+                    StreamingPutError::Transport
+                }
+            })?;
+            if data.len() > state.source_body_limits.max_frame_bytes {
+                return Err(StreamingPutError::SourceFrameTooLarge);
+            }
+            let decoded = if let Some(verifier) = authentication
+                .as_mut()
+                .and_then(|a| a.body_verifier.as_mut())
+            {
+                verifier.push(&data).map_err(StreamingPutError::Integrity)?
+            } else {
+                vec![data]
+            };
+            for chunk in decoded {
+                if let Some(verifier) = content_md5.as_mut() {
+                    verifier.update(&chunk);
+                }
+                input_bytes = input_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(StreamingPutError::InputTooLarge)?;
+                if input_bytes > state.source_body_limits.max_bytes {
+                    return Err(StreamingPutError::InputTooLarge);
+                }
+                let mut offset = 0;
+                while offset < chunk.len() {
+                    let end = chunk.len().min(offset + config.chunk_size as usize);
+                    let encoded = object
+                        .as_mut()
+                        .expect("the object session lives until finish")
+                        .update(chunk[offset..end].to_vec())
+                        .await
+                        .map_err(StreamingPutError::Pipeline)?;
+                    write_encrypted_output(
+                        &sink,
+                        &mut output_hasher,
+                        &mut output_bytes,
+                        max_output_bytes,
+                        &encoded,
+                    )
+                    .await?;
+                    offset = end;
+                }
+            }
+        }
+        if let Some(verifier) = authentication.as_mut().and_then(|a| a.body_verifier.take()) {
+            let verified = verifier.finish().map_err(StreamingPutError::Integrity)?;
+            if verified != input_bytes {
+                return Err(StreamingPutError::Integrity(
+                    IntegrityError::DecodedLengthMismatch,
+                ));
+            }
+        }
+        if let Some(verifier) = content_md5.take() {
+            verifier.finish().map_err(StreamingPutError::Integrity)?;
+        }
+        let (final_frame, fuel_consumed) = object
+            .take()
+            .expect("the object session lives until finish")
+            .finish()
+            .await
+            .map_err(StreamingPutError::Pipeline)?;
+        validate_final_frame(&final_frame, config.chunk_size)?;
+        write_encrypted_output(
+            &sink,
+            &mut output_hasher,
+            &mut output_bytes,
+            max_output_bytes,
+            &final_frame,
+        )
+        .await?;
+        let pipeline_evidence = snapshot.pipeline_evidence(
+            fuel_consumed,
+            pipeline_started.elapsed().as_millis() as u64,
+            "none",
+        );
+        let output_digest = hex::encode(output_hasher.finalize());
+        let mut sink = sink.lock().await;
+        sink.verify_output(output_bytes, &output_digest).await?;
+        let mut usage_event = UsageEvent::from_grant(grant, input_bytes, output_bytes);
+        if let Some(evidence) = &pipeline_evidence {
+            usage_event = usage_event.with_pipeline_evidence(evidence.clone());
+        }
+        persist_transaction_usage_evidence(
+            state.operation_journal.as_ref(),
+            sink.usage_journal_operation_id(),
+            &usage_event,
+        )
+        .await
+        .map_err(TransactionError::from)?;
+        sink.record_usage_evidence(&usage_event).await?;
+        let stored = sink.complete(DestinationCommitAuthority::SinglePut).await?;
+        Ok((stored, output_bytes, input_bytes, pipeline_evidence))
+    }
+    .await;
+
+    match processing {
+        Ok((stored, output_bytes, input_bytes, pipeline_evidence)) => {
+            sink_guard.disarm();
+            Ok((
+                authentication
+                    .take()
+                    .expect("the encrypted path never yields authentication")
+                    .auth,
+                stored,
+                input_bytes,
+                output_bytes,
+                pipeline_evidence,
+            ))
+        }
+        Err(error) => {
+            cancellation.cancel();
+            if let Some(session) = object.take() {
+                let _ = session.cancel_and_wait().await;
+            }
+            let preserve_reservation =
+                abort_uncommitted_sink(&sink, false, grant.operation_id()).await;
+            sink_guard.disarm();
+            if preserve_reservation {
+                return Err(StreamingPutError::PreserveReservation(Box::new(error)));
+            }
+            Err(error)
         }
     }
 }
@@ -1288,13 +1729,16 @@ async fn s3_put_inner(
     if let Some(response) = client_metering_id_rejection(&parts.headers, response_key) {
         return response;
     }
+    if let Some(response) = reserved_marker_rejection(&parts.headers, response_key) {
+        return response;
+    }
     let precondition = match write_precondition(&parts.headers) {
         Ok(precondition) => precondition,
         Err(error) => return streaming_put_error_response(response_key, error),
     };
     let operation = request_operation_identity();
     let resolution_started = Instant::now();
-    let (resolution, byte_preserving) = match resolve_request_pipeline(
+    let (resolution, request_scope) = match resolve_request_pipeline(
         &state,
         auth.workspace_id().as_str(),
         &bucket,
@@ -1303,7 +1747,7 @@ async fn s3_put_inner(
     )
     .await
     {
-        Ok(scoped) => (scoped.resolution, scoped.byte_preserving),
+        Ok(scoped) => (scoped.resolution, scoped.scope),
         Err(error) => {
             record_failed_pipeline_attempt(
                 state.control.as_ref(),
@@ -1387,7 +1831,7 @@ async fn s3_put_inner(
     let backend = &selection.backend;
     // A covered key must never silently degrade to a transformed managed
     // write; the operator scope and the destination assignment conflict.
-    if let Some(error) = byte_preserving_backend_rejection(byte_preserving, backend) {
+    if let Some(error) = byte_preserving_backend_rejection(request_scope, backend) {
         return release_failure(
             state.control.as_ref(),
             &auth_context,
@@ -1512,6 +1956,20 @@ async fn s3_put_inner(
             ManagedStreamingMode::Off | ManagedStreamingMode::Enforce => {}
         }
     }
+    // The record-oriented final-output validator cannot validate ciphertext
+    // frames; encrypted writes reject it before any body consumption.
+    if request_scope == crate::server::pipeline_scope::RequestScope::Encrypted
+        && state.final_output_validation.is_some()
+    {
+        return release_failure(
+            state.control.as_ref(),
+            &auth_context,
+            &grant,
+            response_key,
+            s3_error::not_implemented(response_key),
+        )
+        .await;
+    }
     let validation = if let Some(factory) = &state.final_output_validation {
         let token = cancellation.expect("installed validation runs under its supervisor");
         let unsupported = crate::server::iceberg::is_candidate(
@@ -1570,6 +2028,7 @@ async fn s3_put_inner(
         &key,
         validation,
         precondition,
+        request_scope,
     )
     .await
     {

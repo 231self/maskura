@@ -81,6 +81,7 @@ fn snapshot() -> MultipartSnapshot {
         plugin_snapshot: serde_json::json!([]),
         max_staged_bytes: 1024,
         verified_policy: None,
+        encryption_seed: None,
     }
 }
 fn upload() -> MultipartUpload {
