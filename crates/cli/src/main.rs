@@ -878,6 +878,211 @@ impl Client {
             bail!("S3 GET failed: {}", body);
         }
     }
+
+    /// Returns an un-consumed streaming GET response for the decrypt path.
+    async fn s3_get_stream(&self, bucket: &str, key: &str) -> anyhow::Result<reqwest::Response> {
+        let resp = self
+            .http
+            .get(format!("{}/{}/{}", self.gateway, bucket, key))
+            .headers(self.auth_headers()?)
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            let body = resp.text().await?;
+            bail!("S3 GET failed: {}", body);
+        }
+    }
+
+    /// Streams the object body straight from disk; the CLI never buffers a
+    /// whole file in memory for uploads.
+    async fn s3_put_stream(
+        &self,
+        bucket: &str,
+        key: &str,
+        file: tokio::fs::File,
+    ) -> anyhow::Result<()> {
+        use tokio_util::io::ReaderStream;
+        let mut headers = self.auth_headers()?;
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(content_type_for_key(key)),
+        );
+        let stream = ReaderStream::with_capacity(file, 128 * 1024);
+        let resp = self
+            .http
+            .put(format!("{}/{}/{}", self.gateway, bucket, key))
+            .headers(headers)
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let body = resp.text().await?;
+            bail!("S3 PUT failed: {}", body);
+        }
+    }
+}
+
+/// An owner-only temporary file for decrypted plaintext. Nothing is published
+/// until the full envelope verifies; every failure path deletes the file.
+struct TempPlain {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl std::fmt::Debug for TempPlain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TempPlain")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TempPlain {
+    #[cfg(test)]
+    fn read_staged(&mut self) -> anyhow::Result<Vec<u8>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let file = self.file.as_mut().expect("staged file");
+        file.seek(SeekFrom::Start(0))?;
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)?;
+        Ok(buffer)
+    }
+}
+
+impl TempPlain {
+    fn create() -> anyhow::Result<Self> {
+        let base = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let mut last = None;
+        for attempt in 0..4u32 {
+            let path = base.join(format!(
+                "maskura-decrypt-{}-{}-{attempt}.tmp",
+                std::process::id(),
+                stamp
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).read(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => return Ok(Self { path, file: Some(file) }),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(anyhow::Error::new(last.expect("at least one attempt")))
+            .context("cannot create a private temporary file")
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.file
+            .as_mut()
+            .expect("temp file open until publish")
+            .write_all(bytes)
+            .map_err(|error| {
+                self.cleanup();
+                anyhow::Error::new(error).context("cannot stage decrypted plaintext")
+            })
+    }
+
+    /// Only called after full verification: flushes, rewinds, copies to
+    /// stdout, and removes the staged file.
+    fn publish_to_stdout(mut self) -> anyhow::Result<()> {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        let mut file = self
+            .file
+            .take()
+            .expect("temp file open until publish");
+        file.flush()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut stdout = std::io::stdout().lock();
+        let mut buffer = vec![0u8; 128 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            stdout.write_all(&buffer[..read])?;
+        }
+        stdout.flush()?;
+        self.cleanup();
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for TempPlain {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Decrypt a whole-object envelope while streaming: frames are written to an
+/// owner-only temporary file, the final frame must verify, and only then is
+/// the plaintext published. No failure path leaves plaintext behind.
+async fn decrypt_object_stream<S, E>(
+    stream: S,
+    head: Vec<u8>,
+    private_pem: &str,
+) -> anyhow::Result<TempPlain>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    use futures_util::TryStreamExt as _;
+    use maskura_object_crypto::HybridPrivateKey;
+    use maskura_object_crypto::envelope::Decryptor;
+
+    let private = HybridPrivateKey::parse_pem(private_pem.trim())
+        .map_err(|error| anyhow::anyhow!("cannot load the whole-object private key: {error}"))?;
+    let mut decryptor = Decryptor::new(private);
+    let mut temp = TempPlain::create()?;
+    let result: anyhow::Result<()> = async {
+        let first = decryptor
+            .push(&head)
+            .map_err(|error| anyhow::anyhow!("envelope rejected: {error}"))?;
+        temp.write(&first)?;
+        let mut stream = stream;
+        while let Some(chunk) = stream
+            .try_next()
+            .await
+            .map_err(|error| anyhow::anyhow!(error).context("download failed"))?
+        {
+            let plain = decryptor
+                .push(&chunk)
+                .map_err(|error| anyhow::anyhow!("envelope rejected: {error}"))?;
+            temp.write(&plain)?;
+        }
+        decryptor
+            .finish()
+            .map_err(|error| anyhow::anyhow!("envelope incomplete or tampered: {error}"))?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        temp.cleanup();
+        return Err(error);
+    }
+    Ok(temp)
 }
 
 /// Hosted (SaaS control plane) client. Authenticates exclusively with a
@@ -2358,16 +2563,17 @@ async fn main() -> anyhow::Result<()> {
 
         Command::Put { file, key, bucket } => {
             let client = Client::new(&cli, &config)?;
-            let data = std::fs::read(file).with_context(|| {
+            // Streamed straight from disk: the CLI never buffers a whole file.
+            let opened = tokio::fs::File::open(file).await.with_context(|| {
                 format!(
                     "Cannot read {} — create it first, e.g. `echo \"jane.doe@example.com 4111111111111111\" > {}`",
                     file.display(),
                     file.display()
                 )
             })?;
-            let len = data.len();
+            let len = opened.metadata().await?.len();
             let bucket = client.bucket(&cli, bucket.as_deref());
-            client.s3_put(&bucket, key, data).await?;
+            client.s3_put_stream(&bucket, key, opened).await?;
             println!(
                 "Uploaded {} -> {}/{} ({} bytes)",
                 file.display(),
@@ -2384,14 +2590,48 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let client = Client::new(&cli, &config)?;
             let bucket = client.bucket(&cli, bucket.as_deref());
-            let mut data = client.s3_get(&bucket, key).await?;
             if let Some(path) = decrypt {
                 let private_key_pem = std::fs::read_to_string(path)
                     .with_context(|| format!("Cannot read private key at {}", path.display()))?;
-                data = hybrid::decrypt_payload(&data, &private_key_pem)
-                    .context("Cannot decrypt object payload")?;
+                let response = client.s3_get_stream(&bucket, key).await?;
+                use futures_util::TryStreamExt as _;
+                let mut stream = response.bytes_stream();
+                // Detect the envelope format from the stream head: `MSKURA01`
+                // routes to the whole-object path; everything else keeps the
+                // JSON field-envelope behavior.
+                let mut head: Vec<u8> = Vec::new();
+                loop {
+                    let next = stream
+                        .try_next()
+                        .await
+                        .map_err(|error| anyhow::anyhow!("download failed: {error}"))?;
+                    let Some(chunk) = next else { break };
+                    head.extend_from_slice(&chunk);
+                    if head.len() >= 8 {
+                        break;
+                    }
+                }
+                if maskura_object_crypto::envelope::looks_like_object_envelope(&head) {
+                    let temp = decrypt_object_stream(stream, head, &private_key_pem).await?;
+                    temp.publish_to_stdout()?;
+                } else {
+                    // Existing JSON field-envelope path (whole buffer).
+                    let mut data = head;
+                    while let Some(chunk) = stream
+                        .try_next()
+                        .await
+                        .map_err(|error| anyhow::anyhow!("download failed: {error}"))?
+                    {
+                        data.extend_from_slice(&chunk);
+                    }
+                    let plain = hybrid::decrypt_payload(&data, &private_key_pem)
+                        .context("Cannot decrypt object payload")?;
+                    std::io::Write::write_all(&mut std::io::stdout(), &plain)?;
+                }
+            } else {
+                let data = client.s3_get(&bucket, key).await?;
+                std::io::Write::write_all(&mut std::io::stdout(), &data)?;
             }
-            std::io::Write::write_all(&mut std::io::stdout(), &data)?;
         }
 
         Command::List => {
@@ -3107,5 +3347,113 @@ mod tests {
     fn hosted_env_names_are_canonical() {
         assert_eq!(HOSTED_WORKSPACE_ID_ENV.name(), "MASKURA_WORKSPACE_ID");
         assert_eq!(HOSTED_ACCESS_TOKEN_ENV.name(), "MASKURA_ACCESS_TOKEN");
+    }
+}
+
+#[cfg(test)]
+mod object_decrypt_tests {
+    use super::*;
+    use base64::Engine as _;
+    use maskura_object_crypto::hybrid::generate_keypair;
+
+    fn fixture_case(name: &str) -> (String, Vec<u8>, Vec<u8>, String) {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../object-crypto/tests/fixtures/whole-object-vectors.json");
+        let raw = std::fs::read(path).expect("shared vectors fixture");
+        let document: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let private_pem = document["recipient"]["private_pem"].as_str().unwrap().to_string();
+        for case in document["cases"].as_array().unwrap() {
+            if case["name"] == name {
+                return (
+                    case["seed_b64"].as_str().unwrap().to_string(),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(case["plaintext_b64"].as_str().unwrap())
+                        .unwrap(),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(case["ciphertext_b64"].as_str().unwrap())
+                        .unwrap(),
+                    private_pem,
+                );
+            }
+        }
+        panic!("missing vector case {name}");
+    }
+
+    fn ok_stream(
+        chunks: Vec<bytes::Bytes>,
+    ) -> futures_util::stream::BoxStream<
+        'static,
+        Result<bytes::Bytes, std::io::Error>,
+    > {
+        use futures_util::StreamExt as _;
+        futures_util::stream::iter(chunks.into_iter().map(Ok)).boxed()
+    }
+
+    #[tokio::test]
+    async fn object_decrypt_reassembles_plaintext_from_wire_chunks() {
+        let (_seed, plaintext, ciphertext, private_pem) = fixture_case("chunk-plus-one");
+        // Split like the network would: 7-byte head probe plus ragged chunks.
+        let head = ciphertext[..7].to_vec();
+        let rest: Vec<bytes::Bytes> = ciphertext[7..]
+            .chunks(5000)
+            .map(<[u8]>::to_vec)
+            .map(bytes::Bytes::from)
+            .collect();
+        let mut temp = decrypt_object_stream(ok_stream(rest), head, &private_pem)
+            .await
+            .expect("streaming decrypt");
+        let path = temp.path.clone();
+        let staged = temp.read_staged().unwrap();
+        assert_eq!(staged, plaintext);
+        drop(temp);
+        assert!(!path.exists(), "staged plaintext must be removed on drop");
+    }
+
+    #[tokio::test]
+    async fn truncated_download_fails_and_leaves_no_plaintext() {
+        let (_seed, _plaintext, ciphertext, private_pem) = fixture_case("two-chunks-plus-three");
+        let head = ciphertext[..40].to_vec();
+        let truncated = ciphertext[40..ciphertext.len() - 30].to_vec();
+        let error = decrypt_object_stream(
+            ok_stream(vec![bytes::Bytes::from(truncated)]),
+            head,
+            &private_pem,
+        )
+        .await
+        .expect_err("truncation must fail");
+        assert!(format!("{error:?}").contains("envelope"));
+    }
+
+    #[tokio::test]
+    async fn wrong_key_fails_with_the_header_key_id() {
+        let (_seed, _plaintext, ciphertext, _pem) = fixture_case("one-byte");
+        let (_, wrong) = generate_keypair([0xFE; 32], [0xFD; 64]);
+        let head = ciphertext[..16].to_vec();
+        let rest = ciphertext[16..].to_vec();
+        let error = decrypt_object_stream(
+            ok_stream(vec![bytes::Bytes::from(rest)]),
+            head,
+            &wrong.to_pem(),
+        )
+        .await
+        .expect_err("wrong recipient must fail");
+        let message = format!("{error:?}");
+        assert!(message.contains("key id"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn tampered_ciphertext_fails_the_stream_decrypt() {
+        let (_seed, _plaintext, ciphertext, private_pem) = fixture_case("exact-chunk");
+        let mut tampered = ciphertext.clone();
+        let position = tampered.len() / 2;
+        tampered[position] ^= 0x80;
+        let error = decrypt_object_stream(
+            ok_stream(vec![bytes::Bytes::from(tampered[32..].to_vec())]),
+            tampered[..32].to_vec(),
+            &private_pem,
+        )
+        .await
+        .expect_err("bit flip must fail");
+        assert!(format!("{error:?}").contains("envelope"));
     }
 }
