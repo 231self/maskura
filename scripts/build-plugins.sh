@@ -103,4 +103,20 @@ wasm-tools component new \
   "${NO_WASI_BIN_DIR}/maskura_test_plugin_binary_reductor.wasm" \
   -o "${TEST_OUT_DIR}/test-binary-reductor.component.wasm"
 
+# Object-transformer fixture: no host imports, bare Wasm target.
+cargo build --locked --release -p maskura-test-plugin-object-transformer --target "$NO_WASI_TARGET"
+wasm-tools component new \
+  "${NO_WASI_BIN_DIR}/maskura_test_plugin_object_transformer.wasm" \
+  -o "${TEST_OUT_DIR}/test-object-transformer.component.wasm"
+
+# The whole-object encryption plugin is a no-host-import object-transformer:
+# build for the bare Wasm target and componentize without a WASI adapter.
+echo "=== Building maskura-plugin-crypto-whole-object (object world, no WASI) ==="
+cargo build --locked --release -p maskura-plugin-crypto-whole-object --target "$NO_WASI_TARGET"
+wasm-tools component new \
+  "${NO_WASI_BIN_DIR}/maskura_plugin_crypto_whole_object.wasm" \
+  -o "${OUT_DIR}/whole-object-encrypt.component.wasm"
+cp "plugins/crypto/whole-object-encrypt/plugin.toml" "${OUT_DIR}/whole-object-encrypt.plugin.toml"
+echo "    -> ${OUT_DIR}/whole-object-encrypt.component.wasm (object world)"
+
 echo "=== All plugin and runtime test components built ==="

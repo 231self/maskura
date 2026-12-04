@@ -766,6 +766,7 @@ impl PipelineResolver for KeyScopeResolver {
         let fingerprint =
             maskura_gateway::pipeline::resolution_fingerprint(direction, &steps, true, limits);
         Ok(Some(PipelineResolution {
+            scope: maskura_gateway::pipeline::PipelineScope::Normal,
             locator: PipelineLocator {
                 revision: self.revision.to_string(),
                 fingerprint,

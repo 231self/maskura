@@ -17,7 +17,7 @@ from .signing import streaming
 from .relay import Loopback, Relay, verify_endpoint
 
 LABEL = 'maskura.release.feedback'
-COMPONENTS = ('noop', 'pii-default', 'email-detect', 'ssn-detect', 'card-detect', 'envelope-encrypt', 'stable-encrypt')
+COMPONENTS = ('noop', 'pii-default', 'email-detect', 'ssn-detect', 'card-detect', 'envelope-encrypt', 'stable-encrypt', 'whole-object-encrypt')
 EXPECTED_FILES = {name + suffix for name in COMPONENTS for suffix in ('.component.wasm', '.plugin.toml')}
 ID = re.compile(r'sha256:[0-9a-f]{64}')
 

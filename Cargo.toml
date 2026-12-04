@@ -7,6 +7,7 @@ members = [
   "crates/error",
   "crates/policy",
   "crates/pipeline-config",
+  "crates/object-crypto",
   "crates/wasm-runtime",
   "crates/gateway",
   "crates/mcp",
@@ -19,13 +20,15 @@ members = [
   "plugins/filters/payment-card",
   "plugins/crypto/envelope",
   "plugins/crypto/deterministic",
+  "plugins/crypto/whole-object-encrypt",
   "tests/plugins/transformer",
   "tests/plugins/transformer-context",
   "tests/plugins/binary-reductor",
+  "tests/plugins/object-transformer",
 ]
 
 [workspace.package]
-version = "0.7.37"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/231self/maskura"

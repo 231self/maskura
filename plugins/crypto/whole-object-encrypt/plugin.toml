@@ -1,0 +1,8 @@
+schema_version = 1
+id = "maskura.crypto.whole-object-encrypt"
+name = "Whole-object hybrid encryption"
+category = "crypto"
+status = "official"
+version = "1.0.0"
+world = "maskura:plugin/object-transformer@0.1.0"
+capabilities = ["entropy_seed"]

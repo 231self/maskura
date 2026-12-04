@@ -329,6 +329,7 @@ async fn multipart_success_and_exact_replay_meter_with_one_stable_identity() {
 fn multipart_pipeline_restore_accepts_new_static_and_rejects_legacy_or_tampered_state() {
     let limits = PipelineLimits::default();
     let resolution = crate::pipeline::PipelineResolution {
+        scope: crate::pipeline::PipelineScope::Normal,
         locator: crate::pipeline::PipelineLocator {
             revision: "static".to_string(),
             fingerprint: crate::pipeline::resolution_fingerprint(
@@ -380,6 +381,7 @@ fn multipart_pipeline_restore_freezes_hosted_assignment_and_detects_substitution
         policy_generation: Some(3),
         explicit_passthrough: true,
         limits,
+        scope: crate::pipeline::PipelineScope::Normal,
     };
     resolution.locator.fingerprint = crate::pipeline::resolution_fingerprint_with_assignment(
         crate::pipeline::PipelineDirection::Write,
@@ -553,6 +555,7 @@ async fn multipart_recovery_orders_artifacts_before_expiry_and_retries_on_next_r
                 plugin_snapshot: serde_json::json!({}),
                 max_staged_bytes: 1024,
                 verified_policy: None,
+                encryption_seed: None,
             },
             lifecycle: MultipartLifecycle::Open,
             staged_bytes: 0,

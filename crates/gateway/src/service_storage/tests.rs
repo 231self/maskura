@@ -232,6 +232,7 @@ async fn scratch_repro_managed_multipart_full_publish() {
                 plugin_snapshot: serde_json::json!({}),
                 max_staged_bytes: 1024 * 1024,
                 verified_policy: None,
+                encryption_seed: None,
             },
             lifecycle: MultipartLifecycle::Open,
             staged_bytes: 0,

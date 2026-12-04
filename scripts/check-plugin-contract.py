@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORLD = "maskura:plugin/transformer@0.1.0"
+OBJECT_WORLD = "maskura:plugin/object-transformer@0.1.0"
 LOADABLE_ROOTS = (
     ROOT / "plugins" / "filters",
     ROOT / "plugins" / "crypto",
@@ -103,8 +104,8 @@ def check_manifests() -> None:
             fail(f"{metadata_path.relative_to(ROOT)} category must be {category!r}")
         if metadata.get("status") not in ALLOWED_STATUS:
             fail(f"{metadata_path.relative_to(ROOT)} has an invalid status")
-        if metadata.get("world") != WORLD:
-            fail(f"{metadata_path.relative_to(ROOT)} must use {WORLD}")
+        if metadata.get("world") not in (WORLD, OBJECT_WORLD):
+            fail(f"{metadata_path.relative_to(ROOT)} must use {WORLD} or {OBJECT_WORLD}")
         identifier = metadata.get("id")
         if not isinstance(identifier, str) or not identifier.startswith(f"maskura.{category}."):
             fail(f"{metadata_path.relative_to(ROOT)} has an invalid id")
@@ -158,12 +159,22 @@ def check_bundled_component_context() -> None:
         b"stable-key",
         b"stable-fields",
     )
+    # The object-transformer context carries no stable-material fields.
+    object_required_fields = tuple(
+        field for field in required_fields if field not in (b"stable-key", b"stable-fields")
+    )
     components = sorted((ROOT / "components").glob("*.component.wasm"))
     if not components:
         fail("no bundled plugin components were found")
     for component in components:
         payload = component.read_bytes()
-        missing = [field.decode() for field in required_fields if field not in payload]
+        manifest = component.with_name(component.name.replace(".component.wasm", ".plugin.toml"))
+        fields = required_fields
+        if manifest.is_file():
+            world = tomllib.loads(manifest.read_text()).get("world")
+            if world == OBJECT_WORLD:
+                fields = object_required_fields
+        missing = [field.decode() for field in fields if field not in payload]
         if missing:
             fail(
                 f"{component.relative_to(ROOT)} has a stale context contract; "

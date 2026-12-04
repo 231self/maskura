@@ -135,6 +135,7 @@ pub(crate) fn multipart_snapshot(
         plugin_snapshot,
         max_staged_bytes: max_bytes,
         verified_policy,
+        encryption_seed: None,
     })
 }
 
@@ -178,6 +179,25 @@ pub(crate) fn staged_part_reservation(headers: &HeaderMap) -> Result<u64, PartRe
     Ok(bytes)
 }
 
+/// ADR 0039: the whole-object encryption marker names are gateway-owned.
+/// Requests carrying them are rejected at ingestion on EVERY write path
+/// (plain and encrypted), before the body is consumed.
+pub(crate) fn reserved_marker_rejection(
+    headers: &HeaderMap,
+    key: &str,
+) -> Option<axum::response::Response> {
+    for name in crate::transaction::metadata::ENCRYPTION_MARKER_NAMES {
+        let header = format!("x-amz-meta-{name}");
+        if headers.get(header.as_str()).is_some() {
+            return Some(s3_error::invalid_request(
+                key,
+                "The request contains a reserved metadata header.",
+            ));
+        }
+    }
+    None
+}
+
 pub(crate) fn multipart_stored_metadata(
     snapshot: &MultipartSnapshot,
 ) -> Result<MultipartStoredMetadata, &'static str> {
@@ -216,11 +236,21 @@ pub(crate) fn multipart_stored_metadata(
             &user_metadata,
         )?;
     }
+    // Initiation snapshots are customer-authored: the gateway encryption
+    // markers must never be present here (ADR 0039). An encrypted completion
+    // adds them after this replay validation.
+    if user_metadata
+        .keys()
+        .any(|name| crate::transaction::metadata::is_encryption_marker_name(name))
+    {
+        return Err("multipart snapshot carries reserved encryption markers");
+    }
     Ok(MultipartStoredMetadata {
         representation_headers,
         user_metadata,
         tags: snapshot.tags.clone(),
         checksum_algorithm: snapshot.checksum_mode.clone(),
+        encryption_markers: false,
     })
 }
 
@@ -272,6 +302,7 @@ pub(crate) fn single_put_stored_metadata(headers: &HeaderMap) -> MultipartStored
             .get("x-amz-checksum-algorithm")
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned),
+        encryption_markers: false,
     }
 }
 
@@ -985,25 +1016,53 @@ pub(crate) async fn complete_staged_multipart(
         .ok_or_else(|| {
             MultipartCompletionError::Invalid("multipart Content-Type is missing".to_string())
         })?;
+    // ADR 0039: the frozen resolution decides completion. An encrypted
+    // upload branches before the current-scope lookup, the table rejection,
+    // and any format dispatch; the frozen recipient and plugin remain
+    // authoritative.
+    if resolution.scope == crate::pipeline::PipelineScope::Encrypted {
+        return complete_staged_encrypted_multipart(
+            state,
+            staging,
+            identity,
+            upload,
+            lease,
+            operation,
+            backend,
+            snapshot,
+            resolution,
+            precondition,
+        )
+        .await;
+    }
     // Byte-preserving scopes publish the exact part bytes (ADR 0036), so the
-    // table-unit rejection and the format adapters below do not apply.
-    let byte_preserving = byte_preserving_covers_async(
+    // table-unit rejection and the format adapters below do not apply. A
+    // pre-rule upload may not complete as plaintext once encryption covers
+    // the key (ADR 0039); resolver errors fail closed.
+    let current_scope = request_scope_covers_async(
         state,
         operation.auth.workspace_id().as_str(),
         &identity.bucket,
         &identity.key,
     )
-    .await;
+    .await
+    .map_err(|error| MultipartCompletionError::Streaming(StreamingPutError::Pipeline(error)))?;
+    if current_scope == crate::server::pipeline_scope::RequestScope::Encrypted {
+        return Err(MultipartCompletionError::Invalid(
+            "an encryption rule now covers this key; abort and re-upload so the object is encrypted".to_string(),
+        ));
+    }
+    let byte_preserving =
+        current_scope == crate::server::pipeline_scope::RequestScope::BytePreserving;
     // Table units are single-object operations (ADR 0028): a staged
     // multipart completion targeting a table root document or sub-unit fails
     // closed rather than publishing a per-object processed write.
     if let Some(error) = crate::server::iceberg::multipart_table_rejection(
-        state,
-        operation.auth.workspace_id().as_str(),
         &backend,
         &identity.bucket,
         &identity.key,
         Some(content_type),
+        current_scope,
     )
     .await
     {
@@ -1278,6 +1337,315 @@ pub(crate) async fn complete_staged_multipart(
             error
         }
     })
+}
+
+async fn write_encrypted_completion_bytes(
+    sink: &mut Box<dyn ObjectSinkTransaction>,
+    hasher: &mut sha2::Sha256,
+    output_bytes: &mut u64,
+    max_output_bytes: u64,
+    bytes: &[u8],
+) -> Result<(), MultipartCompletionError> {
+    use sha2::Digest as _;
+    *output_bytes = output_bytes
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| {
+            MultipartCompletionError::Invalid("encrypted output is too large".to_string())
+        })?;
+    if *output_bytes > max_output_bytes {
+        return Err(MultipartCompletionError::Invalid(
+            "encrypted output exceeds the pipeline output limit".to_string(),
+        ));
+    }
+    hasher.update(bytes);
+    sink.write(bytes::Bytes::copy_from_slice(bytes)).await?;
+    Ok(())
+}
+
+/// Complete an upload frozen under an `encrypted` resolution scope (ADR 0039).
+///
+/// One object session encrypts the concatenated selected parts into a single
+/// envelope: the per-completion seed derives from the unwrapped upload seed,
+/// the selected part identities, and the frozen resolution fingerprint, so an
+/// identical retry reproduces identical ciphertext while any change in part
+/// selection or content changes the data key and nonce prefix (never an
+/// AES-GCM nonce reuse across different plaintexts).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_staged_encrypted_multipart(
+    state: &AppState,
+    staging: &MultipartStaging,
+    identity: &MultipartIdentity,
+    upload: &MultipartUpload,
+    lease: &CompletionLease,
+    operation: AuthorizedOperation<'_>,
+    backend: ResolvedBackend,
+    snapshot: crate::plugin_registry::PipelineSnapshot,
+    resolution: &crate::pipeline::PipelineResolution,
+    precondition: Option<crate::transaction::WritePrecondition>,
+) -> Result<MultipartCompletionResult, MultipartCompletionError> {
+    use sha2::Digest as _;
+    let invalid = |detail: String| MultipartCompletionError::Invalid(detail);
+
+    // (1) Frozen encryption config.
+    let config_json = snapshot
+        .encryption_config()
+        .ok_or_else(|| invalid("encrypted upload without an object snapshot slot".to_string()))?
+        .to_string();
+    let config = crate::server::s3_upload::EncryptionStepConfig::parse(&config_json)
+        .map_err(MultipartCompletionError::Streaming)?;
+    let recipient = maskura_object_crypto::HybridPublicKey::parse_pem(&config.public_key)
+        .map_err(|error| invalid(format!("encryption recipient key is invalid: {error}")))?;
+    let recipient_fingerprint = recipient.fingerprint();
+
+    // (2) Wrapped seed: unwrap and verify the upload binding before any
+    // staging read; missing or foreign seeds fail closed.
+    let wrapped = upload
+        .snapshot
+        .encryption_seed
+        .as_ref()
+        .ok_or_else(|| invalid("encrypted upload carries no encryption seed".to_string()))?;
+    let plaintext = staging
+        .wrapping
+        .unwrap(wrapped.as_bytes())
+        .map_err(|_| invalid("encryption seed unwrap failed".to_string()))?;
+    let upload_seed = crate::multipart_staging::parse_seed_payload(
+        &plaintext,
+        &identity.tenant_id,
+        &identity.bucket,
+        &identity.key,
+        &identity.upload_id,
+        &resolution.locator.fingerprint,
+    )
+    .map_err(MultipartCompletionError::Staging)?;
+    let completion_seed = crate::multipart_staging::derive_completion_seed(
+        &upload_seed,
+        &lease.selected_parts,
+        &resolution.locator.fingerprint,
+    );
+
+    // (3) Stored metadata: replay validation first (markers can never exist
+    // in the initiation snapshot), then the gateway adds them.
+    let mut stored = multipart_stored_metadata(&upload.snapshot)
+        .map_err(|detail| invalid(detail.to_string()))?;
+    validate_multipart_checksum_mode(&upload.snapshot)
+        .map_err(|detail| invalid(detail.to_string()))?;
+    let original_content_type = upload
+        .snapshot
+        .metadata
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    stored.representation_headers.clear();
+    stored.user_metadata.insert(
+        "maskura-encryption".to_string(),
+        maskura_object_crypto::envelope::ENCRYPTION_MARKER.to_string(),
+    );
+    stored.user_metadata.insert(
+        "maskura-key-id".to_string(),
+        crate::transaction::metadata::encode_key_id_hex(&config.key_id),
+    );
+    stored.user_metadata.insert(
+        "maskura-original-content-type".to_string(),
+        original_content_type,
+    );
+    stored.encryption_markers = true;
+
+    let fingerprint = upload
+        .complete_request_fingerprint
+        .as_deref()
+        .ok_or_else(|| invalid("multipart completion fingerprint is missing".to_string()))?;
+    let destination_operation_id =
+        crate::multipart_staging::DestinationCommitPermit::deterministic_operation_id(
+            identity,
+            fingerprint,
+        );
+    let coordinator = multipart_completion_coordinator(state, staging)?;
+    renew_and_fence_completion(staging, identity, lease).await?;
+    let mut sink = begin_streaming_sink(
+        state,
+        backend,
+        operation,
+        destination_operation_id,
+        &identity.bucket,
+        &identity.key,
+        "application/octet-stream",
+        Some((&coordinator, identity, fingerprint)),
+        Some(stored),
+        precondition,
+    )
+    .await
+    .map_err(MultipartCompletionError::Streaming)?;
+    coordinator
+        .bind_existing_operation(destination_operation_id, identity)
+        .await?;
+
+    let cancellation = trusted_wasm_cancellation();
+    let context = maskura_wasm_runtime::ObjectContext {
+        format: "binary".to_string(),
+        content_type: "application/octet-stream".to_string(),
+        policy_version: 0,
+        operation: maskura_wasm_runtime::ObjectOperation::Write,
+        config_json: None,
+        public_key_pem: None,
+        entropy_seed: *completion_seed,
+    };
+    let (header, object) = match snapshot
+        .clone()
+        .start_object_session(context, config.chunk_size as usize, cancellation.clone())
+        .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            return Err(MultipartCompletionError::from(error));
+        }
+    };
+    let mut object = Some(object);
+
+    let processing = async {
+        let mut input_bytes = 0_u64;
+        let mut output_bytes = 0_u64;
+        let mut output_hasher = sha2::Sha256::new();
+        crate::server::s3_upload::validate_encrypted_header(
+            &header,
+            &config,
+            &recipient_fingerprint,
+        )
+        .map_err(MultipartCompletionError::Streaming)?;
+        write_encrypted_completion_bytes(
+            &mut sink,
+            &mut output_hasher,
+            &mut output_bytes,
+            snapshot.max_output_bytes(),
+            &header,
+        )
+        .await?;
+        for part in &lease.selected_parts {
+            renew_and_fence_completion(staging, identity, lease).await?;
+            let body = staging.artifacts.get(&part.artifact_key).await?;
+            renew_and_fence_completion(staging, identity, lease).await?;
+            let mut last_renewal = std::time::Instant::now();
+            let mut reader = EncryptedPartReader::open(
+                body,
+                identity,
+                part,
+                &upload.snapshot,
+                staging.wrapping.clone(),
+            )
+            .await?;
+            let mut part_bytes = 0_u64;
+            let mut part_sha256 = sha2::Sha256::new();
+            let mut part_md5 = Md5::new();
+            loop {
+                renew_completion_if_due(staging, identity, lease, &mut last_renewal).await?;
+                let Some(chunk) = reader.next_chunk().await? else {
+                    break;
+                };
+                part_bytes = part_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| invalid("multipart part is too large".to_string()))?;
+                input_bytes = input_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| invalid("multipart input is too large".to_string()))?;
+                if part_bytes > part.size_bytes || input_bytes > state.source_body_limits.max_bytes
+                {
+                    return Err(MultipartCompletionError::Invalid(
+                        "multipart input exceeds its limit".to_string(),
+                    ));
+                }
+                part_sha256.update(&chunk);
+                part_md5.update(&chunk);
+                // One continuous envelope: no flush at part boundaries.
+                let mut offset = 0;
+                while offset < chunk.len() {
+                    let end = chunk.len().min(offset + config.chunk_size as usize);
+                    let encoded = object
+                        .as_mut()
+                        .expect("the object session lives until finish")
+                        .update(chunk[offset..end].to_vec())
+                        .await
+                        .map_err(MultipartCompletionError::from)?;
+                    write_encrypted_completion_bytes(
+                        &mut sink,
+                        &mut output_hasher,
+                        &mut output_bytes,
+                        snapshot.max_output_bytes(),
+                        &encoded,
+                    )
+                    .await?;
+                    offset = end;
+                }
+            }
+            if part_bytes != part.size_bytes
+                || hex::encode(part_sha256.finalize()) != part.checksum_sha256
+                || format!("\"{}\"", hex::encode(part_md5.finalize())) != part.etag
+            {
+                return Err(MultipartCompletionError::Invalid(
+                    "staged multipart artifact does not match its committed part".to_string(),
+                ));
+            }
+        }
+        let (final_frame, fuel_consumed) = object
+            .take()
+            .expect("the object session lives until finish")
+            .finish()
+            .await
+            .map_err(MultipartCompletionError::from)?;
+        crate::server::s3_upload::validate_final_frame(&final_frame, config.chunk_size)
+            .map_err(MultipartCompletionError::Streaming)?;
+        write_encrypted_completion_bytes(
+            &mut sink,
+            &mut output_hasher,
+            &mut output_bytes,
+            snapshot.max_output_bytes(),
+            &final_frame,
+        )
+        .await?;
+        // Retry-stable durable evidence: wall-clock timing never enters the
+        // precommit digest (logs and metrics keep the real duration).
+        let pipeline_evidence = snapshot.pipeline_evidence(fuel_consumed, 0, "none");
+        let checksum_sha256 = hex::encode(output_hasher.finalize());
+        renew_and_fence_completion(staging, identity, lease).await?;
+        sink.verify_output(output_bytes, &checksum_sha256).await?;
+        renew_and_fence_completion(staging, identity, lease).await?;
+        let precommit_result = MultipartCompletionResult {
+            etag: None,
+            checksum_sha256: checksum_sha256.clone(),
+            version_id: None,
+            source_bytes: input_bytes,
+            size_bytes: output_bytes,
+            pipeline_evidence: pipeline_evidence.clone(),
+        };
+        let mut usage_event = multipart_completion_event(operation.grant, &precommit_result);
+        usage_event = usage_event.with_operation_id(destination_operation_id);
+        renew_and_fence_completion(staging, identity, lease).await?;
+        coordinator
+            .publish(
+                identity,
+                fingerprint,
+                lease.fencing_token,
+                precommit_result,
+                &usage_event,
+                &mut sink,
+            )
+            .await
+            .map_err(MultipartCompletionError::from)
+    }
+    .await;
+
+    if processing.is_err() {
+        cancellation.cancel();
+        if let Some(session) = object.take() {
+            let _ = session.cancel_and_wait().await;
+        }
+        if !sink.commit_state().preserves_reservation()
+            && renew_and_fence_completion(staging, identity, lease)
+                .await
+                .is_ok()
+        {
+            let _ = sink.abort().await;
+        }
+    }
+    processing
 }
 
 pub(crate) fn multipart_completion_error_response(
@@ -2228,6 +2596,9 @@ pub(crate) async fn s3_upload_part(
         Err(error) => return authentication_error_response(&key, error),
     };
     if let Some(response) = client_metering_id_rejection(&parts.headers, &key) {
+        return response;
+    }
+    if let Some(response) = reserved_marker_rejection(&parts.headers, &key) {
         return response;
     }
     let Some(staging) = staged_multipart(&state).cloned() else {

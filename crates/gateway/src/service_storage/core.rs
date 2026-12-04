@@ -1294,7 +1294,7 @@ impl ServiceStorage {
                 return false;
             }
             let customer = metadata.iter().filter(|(name, _)| {
-                !crate::transaction::metadata::RESERVED_PROVIDER_NAMES.contains(&name.as_str())
+                !crate::transaction::metadata::PROVIDER_TRANSACTION_NAMES.contains(&name.as_str())
             });
             if customer.clone().count() != decoded.user_metadata.len()
                 || !customer

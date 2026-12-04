@@ -172,6 +172,18 @@ impl BytePreservingScopes {
     pub fn conflicts_with_bucket(&self, bucket: &str) -> bool {
         self.entries.iter().any(|entry| entry.bucket == bucket)
     }
+
+    /// Whether any declared entry overlaps the bucket plus normalized prefix
+    /// (`""` = whole bucket). Overlap means one side contains the other.
+    pub fn overlaps_prefix(&self, bucket: &str, prefix: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.bucket == bucket
+                && (entry.prefix.is_empty()
+                    || prefix.is_empty()
+                    || entry.prefix.starts_with(prefix)
+                    || prefix.starts_with(&entry.prefix))
+        })
+    }
 }
 
 fn format_entry(entry: &ScopeEntry) -> String {
@@ -201,6 +213,7 @@ pub fn byte_preserving_resolution(
         policy_generation: None,
         explicit_passthrough: true,
         limits,
+        scope: crate::pipeline::PipelineScope::Normal,
     }
 }
 

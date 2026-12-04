@@ -102,7 +102,15 @@ fn byte_preserving_scopes(
     let pipeline_buckets = pipeline
         .map(ConfiguredPipelineFile::bucket_scopes)
         .unwrap_or_default();
-    byte_preserving_scopes_from(raw.as_deref(), &managed, &pipeline_buckets)
+    let encryption_scopes = pipeline
+        .map(ConfiguredPipelineFile::encryption_scopes)
+        .unwrap_or_default();
+    byte_preserving_scopes_from(
+        raw.as_deref(),
+        &managed,
+        &pipeline_buckets,
+        &encryption_scopes,
+    )
 }
 
 /// Pure form of [`byte_preserving_scopes`] so the ambiguity rules are testable
@@ -111,6 +119,7 @@ fn byte_preserving_scopes_from(
     raw: Option<&str>,
     managed_buckets: &[&str],
     pipeline_buckets: &[String],
+    encryption_scopes: &[(String, String)],
 ) -> anyhow::Result<crate::byte_preserving::BytePreservingScopes> {
     let scopes = crate::byte_preserving::BytePreservingScopes::parse(raw)
         .map_err(|error| anyhow::anyhow!("invalid MASKURA_BYTE_PRESERVING_SCOPES: {error}"))?;
@@ -128,6 +137,16 @@ fn byte_preserving_scopes_from(
         if scopes.conflicts_with_bucket(bucket) {
             anyhow::bail!(
                 "MASKURA_BYTE_PRESERVING_SCOPES names bucket {bucket:?}, which also has a bucket-scoped pipeline assignment; one write cannot be both byte-preserving and transformed"
+            );
+        }
+    }
+    // ADR 0039: an encryption rule and the operator byte-preserving scope
+    // cannot both own one key. The operator scope is global, so any
+    // overlapping rule (regardless of its workspace field) fails startup.
+    for (bucket, prefix) in encryption_scopes {
+        if scopes.overlaps_prefix(bucket, prefix) {
+            anyhow::bail!(
+                "MASKURA_BYTE_PRESERVING_SCOPES overlaps encryption rule bucket {bucket:?} prefix {prefix:?}; one write cannot be both byte-preserving and encrypted"
             );
         }
     }
@@ -1355,12 +1374,12 @@ mod byte_preserving_startup_tests {
     #[test]
     fn an_absent_or_empty_scope_list_keeps_every_existing_assignment() {
         assert!(
-            byte_preserving_scopes_from(None, &["managed"], &["tenant".to_string()])
+            byte_preserving_scopes_from(None, &["managed"], &["tenant".to_string()], &[])
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            byte_preserving_scopes_from(Some(""), &["managed"], &[])
+            byte_preserving_scopes_from(Some(""), &["managed"], &[], &[])
                 .unwrap()
                 .is_empty()
         );
@@ -1368,25 +1387,26 @@ mod byte_preserving_startup_tests {
 
     #[test]
     fn overlapping_opaque_and_transformed_assignments_fail_startup() {
-        let error = byte_preserving_scopes_from(Some("warehouse"), &["warehouse"], &[])
+        let error = byte_preserving_scopes_from(Some("warehouse"), &["warehouse"], &[], &[])
             .expect_err("managed bucket overlap must be rejected");
         assert!(error.to_string().contains("managed service bucket"));
 
-        let error = byte_preserving_scopes_from(Some("warehouse"), &[], &["warehouse".to_string()])
-            .expect_err("pipeline assignment overlap must be rejected");
+        let error =
+            byte_preserving_scopes_from(Some("warehouse"), &[], &["warehouse".to_string()], &[])
+                .expect_err("pipeline assignment overlap must be rejected");
         assert!(
             error
                 .to_string()
                 .contains("bucket-scoped pipeline assignment")
         );
 
-        byte_preserving_scopes_from(Some("warehouse"), &["other"], &["tenant".to_string()])
+        byte_preserving_scopes_from(Some("warehouse"), &["other"], &["tenant".to_string()], &[])
             .expect("distinct buckets are not ambiguous");
     }
 
     #[test]
     fn malformed_scope_configuration_fails_startup() {
-        let error = byte_preserving_scopes_from(Some("warehouse,warehouse/logs"), &[], &[])
+        let error = byte_preserving_scopes_from(Some("warehouse,warehouse/logs"), &[], &[], &[])
             .expect_err("overlapping entries must be rejected");
         assert!(error.to_string().contains("overlap"));
     }

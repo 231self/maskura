@@ -10,8 +10,23 @@ mod binary_reductor_bindings {
     });
 }
 
+mod object_bindings {
+    #![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
+    wasmtime::component::bindgen!({
+        world: "object-transformer",
+        path: "../plugin-sdk/wit",
+    });
+}
+
 mod binary_reductor;
 mod executor;
+mod object;
+
+pub use object::{
+    MAX_OBJECT_BEGIN_BYTES, OBJECT_FRAME_OVERHEAD_BYTES, ObjectContext, ObjectFilterEngine,
+    ObjectFilterSession, ObjectOperation,
+};
 
 pub use binary_reductor::{
     BinaryReductorClaim, BinaryReductorConfig, BinaryReductorEngine, BinaryReductorPathSegment,

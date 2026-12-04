@@ -136,6 +136,7 @@ impl PipelineResolver for PassthroughReadResolver {
             PipelineDirection::Read => {
                 let limits = PipelineLimits::default();
                 Ok(PipelineResolution {
+                    scope: maskura_gateway::pipeline::PipelineScope::Normal,
                     locator: PipelineLocator {
                         revision: "static".to_string(),
                         fingerprint: resolution_fingerprint(direction, &[], true, limits),

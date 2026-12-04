@@ -1,0 +1,13 @@
+[package]
+name = "maskura-plugin-crypto-whole-object"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+maskura-plugin-sdk = { path = "../../../crates/plugin-sdk" }
+maskura-object-crypto = { path = "../../../crates/object-crypto" }
+serde_json = "1"

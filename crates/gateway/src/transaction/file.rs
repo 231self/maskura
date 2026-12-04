@@ -37,6 +37,7 @@ pub struct FileSinkTransaction {
     user_metadata: BTreeMap<String, String>,
     tags: BTreeMap<String, String>,
     checksum_algorithm: Option<String>,
+    encryption_markers: bool,
     /// Conditional-write precondition the request declared. Enforced inside
     /// the store's mutation lock at commit time.
     precondition: Option<WritePrecondition>,
@@ -50,6 +51,10 @@ pub struct MultipartStoredMetadata {
     pub user_metadata: BTreeMap<String, String>,
     pub tags: BTreeMap<String, String>,
     pub checksum_algorithm: Option<String>,
+    /// True for gateway-authored whole-object encryption records whose user
+    /// map carries the three reserved markers (ADR 0039). Customer builders
+    /// never set this; sink validation then uses the trusted encoder.
+    pub encryption_markers: bool,
 }
 
 impl FileSinkTransaction {
@@ -88,6 +93,7 @@ impl FileSinkTransaction {
             user_metadata: BTreeMap::new(),
             tags: BTreeMap::new(),
             checksum_algorithm: None,
+            encryption_markers: false,
             precondition: None,
         })
     }
@@ -128,6 +134,7 @@ impl FileSinkTransaction {
         sink.user_metadata = metadata.user_metadata;
         sink.tags = metadata.tags;
         sink.checksum_algorithm = metadata.checksum_algorithm;
+        sink.encryption_markers = metadata.encryption_markers;
         Ok(sink)
     }
 
@@ -146,6 +153,7 @@ impl FileSinkTransaction {
         sink.user_metadata = metadata.user_metadata;
         sink.tags = metadata.tags;
         sink.checksum_algorithm = metadata.checksum_algorithm;
+        sink.encryption_markers = metadata.encryption_markers;
         Ok(sink)
     }
 }
@@ -225,6 +233,7 @@ impl ObjectSinkTransaction for FileSinkTransaction {
                     user_metadata: self.user_metadata.clone(),
                     tags: self.tags.clone(),
                     checksum_algorithm: self.checksum_algorithm.clone(),
+                    encryption_markers: self.encryption_markers,
                 };
                 self.publication_started = true;
                 match self
@@ -386,6 +395,7 @@ mod tests {
                     plugin_snapshot: serde_json::json!({}),
                     max_staged_bytes: 1024,
                     verified_policy: None,
+                    encryption_seed: None,
                 },
                 lifecycle: MultipartLifecycle::Open,
                 staged_bytes: 0,

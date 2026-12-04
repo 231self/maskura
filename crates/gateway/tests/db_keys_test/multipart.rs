@@ -26,6 +26,7 @@ fn postgres_multipart_completion_cas_replay_and_fencing_are_durable() {
                     plugin_snapshot: serde_json::json!([]),
                     max_staged_bytes: 1024,
                     verified_policy: None,
+                    encryption_seed: None,
                 },
                 lifecycle: MultipartLifecycle::Open,
                 staged_bytes: 0,

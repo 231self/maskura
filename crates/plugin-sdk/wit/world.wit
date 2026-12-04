@@ -78,3 +78,28 @@ world binary-reductor {
   ) -> result<list<u8>, reductor-error>;
 }
 
+/// A streaming whole-object byte transformer: the host feeds bounded raw
+/// byte slices and the guest emits complete ciphertext (or cleartext)
+/// frames. Used by the whole-object encryption pipeline; the record-oriented
+/// `transformer` world cannot carry arbitrary binary content.
+world object-transformer {
+  enum operation {
+    write,
+    read,
+  }
+
+  record context {
+    format: string,
+    content-type: string,
+    operation: operation,
+    policy-version: u64,
+    config-json: option<string>,
+    public-key-pem: option<string>,
+    entropy-seed: option<list<u8>>,
+  }
+
+  export begin: func(context: context) -> result<list<u8>, string>;
+  export update: func(chunk: list<u8>) -> result<list<u8>, string>;
+  export finish: func() -> result<list<u8>, string>;
+}
+

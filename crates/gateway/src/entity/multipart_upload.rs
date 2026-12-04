@@ -19,6 +19,7 @@ pub struct Model {
     pub plugin_snapshot: Json,
     pub limits: Json,
     pub verified_policy: Option<Json>,
+    pub encryption_seed: Option<Vec<u8>>,
     pub staged_bytes: i64,
     pub reserved_bytes: i64,
     pub expires_at_ms: i64,

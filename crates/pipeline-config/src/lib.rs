@@ -47,8 +47,11 @@ pub use receipt::{
     verify_receipt_suffix,
 };
 pub use schema::{
-    DirectionPipeline, IDENTITY_VERSION, IdentityComponent, IdentitySection, PipelineFile,
-    SCHEMA_VERSION, ScopeOverride, StepDef, WorkspaceScope, config_hash_of, step_config_hash,
+    DEFAULT_ENCRYPTION_CHUNK_SIZE, DirectionPipeline, EncryptionRule, HYBRID_PUBLIC_KEY_PEM_END,
+    HYBRID_PUBLIC_KEY_PEM_MARKER, IDENTITY_VERSION, IdentityComponent, IdentitySection,
+    MAX_ENCRYPTION_CHUNK_SIZE, MIN_ENCRYPTION_CHUNK_SIZE, PipelineFile, SCHEMA_VERSION,
+    ScopeOverride, StepDef, WorkspaceScope, config_hash_of, normalize_encryption_prefix,
+    step_config_hash,
 };
 pub use signing::{TrustRoots, parse_trust_roots};
 pub use trust::{

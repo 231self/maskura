@@ -11,6 +11,32 @@ const VERSION: &str = "1";
 
 /// Provider metadata keys used to identify or bind the physical transaction.
 /// Customer values must never overwrite any of them.
+const TRANSACTION_PROVIDER_NAMES: &[&str] = &[
+    "maskura-operation-id",
+    "maskura-sha256",
+    "maskura-size",
+    "maskura-generation",
+    "maskura-provider-instance",
+    "maskura-provider-account",
+    "maskura-credential-epoch",
+];
+
+/// Transaction-identity provider names (never customer user metadata, unlike
+/// the gateway-authored encryption markers, which round-trip as user
+/// metadata). Used by authority metadata comparison.
+pub(crate) const PROVIDER_TRANSACTION_NAMES: &[&str] = TRANSACTION_PROVIDER_NAMES;
+
+/// Gateway-authored whole-object encryption markers (ADR 0039). They are
+/// reserved against every customer input path but written through the
+/// trusted encoder and returned as ordinary user metadata on read.
+pub(crate) const ENCRYPTION_MARKER_NAMES: &[&str] = &[
+    "maskura-encryption",
+    "maskura-key-id",
+    "maskura-original-content-type",
+];
+
+/// All provider-reserved customer names: transaction identity plus the
+/// encryption markers.
 pub(crate) const RESERVED_PROVIDER_NAMES: &[&str] = &[
     "maskura-operation-id",
     "maskura-sha256",
@@ -19,6 +45,9 @@ pub(crate) const RESERVED_PROVIDER_NAMES: &[&str] = &[
     "maskura-provider-instance",
     "maskura-provider-account",
     "maskura-credential-epoch",
+    "maskura-encryption",
+    "maskura-key-id",
+    "maskura-original-content-type",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +85,10 @@ fn valid_user_name(name: &str) -> bool {
         && !RESERVED_PROVIDER_NAMES
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+pub(crate) fn is_valid_metadata_value(value: &str) -> bool {
+    valid_value(value)
 }
 
 fn valid_value(value: &str) -> bool {
@@ -99,6 +132,101 @@ pub(crate) fn encode_with_representation(
     Ok(record)
 }
 
+/// Trusted entry point for whole-object encrypted writes (ADR 0039). Like
+/// [`encode_with_representation`] every customer name must pass
+/// [`valid_user_name`] (all reserved names rejected); the three encryption
+/// marker names may then be present as gateway-authored entries and are
+/// shape-validated here instead.
+pub(crate) fn encode_with_encryption_markers(
+    content_type: &str,
+    representation: &BTreeMap<String, String>,
+    users: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    if !valid_value(content_type) {
+        return Err("invalid representation metadata value");
+    }
+    let mut record = BTreeMap::from([
+        (VERSION_KEY.to_string(), VERSION.to_string()),
+        ("content-type".to_string(), content_type.to_string()),
+    ]);
+    for (key, value) in representation {
+        if key != "content-encoding" || !valid_value(value) {
+            return Err("invalid representation metadata");
+        }
+        record.insert(ENCODING_KEY.to_string(), value.clone());
+    }
+    let mut marker_values: BTreeMap<&str, String> = BTreeMap::new();
+    for (key, value) in users {
+        if !valid_value(value) {
+            return Err("invalid metadata value");
+        }
+        if ENCRYPTION_MARKER_NAMES.contains(&key.as_str()) {
+            marker_values.insert(key.as_str(), value.clone());
+            continue;
+        }
+        if !valid_user_name(key) {
+            return Err("invalid or reserved customer metadata name");
+        }
+        record.insert(format!("{USER_PREFIX}{key}"), value.clone());
+    }
+    // All three markers are required and must carry exact shapes.
+    if marker_values.len() != ENCRYPTION_MARKER_NAMES.len() {
+        return Err("encrypted writes require the full encryption marker set");
+    }
+    if marker_values.get("maskura-encryption").map(String::as_str)
+        != Some(maskura_object_crypto::envelope::ENCRYPTION_MARKER)
+    {
+        return Err("invalid maskura-encryption marker value");
+    }
+    let key_id_hex = marker_values
+        .get("maskura-key-id")
+        .expect("marker set completeness checked above");
+    let key_id = decode_key_id_hex(key_id_hex).ok_or("invalid maskura-key-id marker value")?;
+    let _ = key_id;
+    if !marker_values
+        .get("maskura-original-content-type")
+        .is_some_and(|value| valid_value(value) && !value.is_empty())
+    {
+        return Err("invalid maskura-original-content-type marker value");
+    }
+    for (name, value) in marker_values {
+        record.insert(format!("{USER_PREFIX}{name}"), value.clone());
+    }
+    Ok(record)
+}
+
+/// Decode a `maskura-key-id` marker value: even-length lowercase hex of
+/// 1-128 UTF-8 bytes without control characters.
+pub(crate) fn decode_key_id_hex(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value.len() > 256
+        || !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let raw = hex::decode(value).ok()?;
+    if raw.is_empty() || raw.len() > 128 || raw.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return None;
+    }
+    String::from_utf8(raw).ok().filter(|key_id| {
+        !key_id.is_empty() && !key_id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    })
+}
+
+/// Encode a key ID into the `maskura-key-id` marker form (lowercase hex).
+pub(crate) fn encode_key_id_hex(key_id: &str) -> String {
+    hex::encode(key_id.as_bytes())
+}
+
+/// Whether a user-metadata name is one of the gateway encryption markers
+/// (replay paths must reject these in initiation-frozen snapshots).
+pub(crate) fn is_encryption_marker_name(name: &str) -> bool {
+    ENCRYPTION_MARKER_NAMES.contains(&name)
+}
+
 pub(crate) fn decode(record: &BTreeMap<String, String>) -> Result<Decoded, &'static str> {
     let versioned = match record.get(VERSION_KEY) {
         Some(value) if value == VERSION => true,
@@ -133,7 +261,9 @@ pub(crate) fn decode(record: &BTreeMap<String, String>) -> Result<Decoded, &'sta
             decoded.internal.insert(key.clone(), value.clone());
         } else if versioned && key.starts_with(USER_PREFIX) {
             let name = &key[USER_PREFIX.len()..];
-            if !valid_user_name(name) {
+            // Customer names reject every reserved name; the gateway's own
+            // encryption markers are legitimate trusted-authored entries.
+            if !valid_user_name(name) && !ENCRYPTION_MARKER_NAMES.contains(&name) {
                 return Err("invalid or reserved customer metadata name");
             }
             decoded

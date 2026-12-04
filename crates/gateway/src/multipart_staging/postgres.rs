@@ -176,6 +176,11 @@ pub(crate) fn upload_model(
             .map(serde_json::to_value)
             .transpose()
             .map_err(json_error)?),
+        encryption_seed: Set(upload
+            .snapshot
+            .encryption_seed
+            .as_ref()
+            .map(|seed| seed.as_bytes().to_vec())),
         staged_bytes: Set(
             i64::try_from(upload.staged_bytes).map_err(|_| StagingError::QuotaExceeded)?
         ),
@@ -273,6 +278,10 @@ pub(crate) fn upload_from_model(
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(json_error)?,
+            encryption_seed: model
+                .encryption_seed
+                .map(|value| Ok(crate::multipart_staging::WrappedEncryptionSeed::new(value)))
+                .transpose()?,
         },
         lifecycle: lifecycle(&model.lifecycle)?,
         staged_bytes: u64::try_from(model.staged_bytes)

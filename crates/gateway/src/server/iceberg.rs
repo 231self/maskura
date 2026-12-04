@@ -142,6 +142,7 @@ fn table_operation_error(error: MaskuraError) -> StreamingPutError {
 /// 2. only a table-root write consults `MASKURA_ENABLE_ICEBERG`, and with the
 ///    gate closed it rejects 501 before a single body byte is polled;
 /// 3. the `body` is read only once the gate is confirmed open.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn streaming_iceberg_single_put(
     state: &AppState,
     authentication: &mut Option<HeaderAuthentication>,
@@ -150,6 +151,7 @@ pub(crate) async fn streaming_iceberg_single_put(
     headers: &HeaderMap,
     body: &mut axum::body::Body,
     key: &str,
+    scope: crate::server::pipeline_scope::RequestScope,
 ) -> Option<
     Result<
         (
@@ -166,12 +168,9 @@ pub(crate) async fn streaming_iceberg_single_put(
         return None;
     }
     // External-catalog storage is stored byte-for-byte (ADR 0036): no table
-    // classification, no gate, no walk.
-    let scope_workspace = authentication
-        .as_ref()
-        .map(|a| a.auth.workspace_id().as_str())
-        .unwrap_or("");
-    if byte_preserving_covers_async(state, scope_workspace, usage.grant.bucket(), key).await {
+    // classification, no gate, no walk. Whole-object encryption (ADR 0039)
+    // likewise outranks table dispatch and never reaches this helper.
+    if scope == crate::server::pipeline_scope::RequestScope::BytePreserving {
         return None;
     }
     let bucket = usage.grant.bucket().to_string();
@@ -518,19 +517,22 @@ async fn table_root_read(
 /// feature gate: a table unit must not fall through to per-object processing
 /// whether or not the table surface is enabled.
 pub(crate) async fn multipart_table_rejection(
-    state: &AppState,
-    workspace_id: &str,
     backend: &ResolvedBackend,
     bucket: &str,
     key: &str,
     content_type: Option<&str>,
+    scope: crate::server::pipeline_scope::RequestScope,
 ) -> Option<MaskuraError> {
     if !is_candidate(key, content_type) {
         return None;
     }
     // Byte-preserving scopes store catalog objects as plain objects, so a
     // multipart upload of a table-unit key is not a table operation there.
-    if byte_preserving_covers_async(state, workspace_id, bucket, key).await {
+    // Encryption scopes take precedence over table rejection (ADR 0039): the
+    // opaque ciphertext is an ordinary object write.
+    if scope == crate::server::pipeline_scope::RequestScope::BytePreserving
+        || scope == crate::server::pipeline_scope::RequestScope::Encrypted
+    {
         return None;
     }
     let store = table_store(backend, bucket);

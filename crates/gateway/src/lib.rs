@@ -125,6 +125,14 @@ impl Gateway {
             )
         })?;
         let resolution = resolver.resolve(workspace_id, bucket, direction).await?;
+        // An encrypted scope is valid only from the key-aware seam; a
+        // non-key-aware resolver cannot select whole-object encryption.
+        if resolution.scope != pipeline::PipelineScope::Normal {
+            return Err(maskura_error::MaskuraError::new(
+                maskura_error::codes::CONFIG_INVALID,
+                "the non-key-aware resolver must return normal scope",
+            ));
+        }
         resolution.verify_fingerprint(direction)?;
         Ok(resolution)
     }

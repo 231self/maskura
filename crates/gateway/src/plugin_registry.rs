@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use maskura_error::{MaskuraError, codes};
 use maskura_wasm_runtime::{
-    CancellationToken, ExecutorConfig, FilterEngine, FilterSession, SensitiveGrant,
-    TransformOutcome, WasmExecutor,
+    CancellationToken, ExecutorConfig, FilterEngine, FilterSession, ObjectFilterEngine,
+    SensitiveGrant, TransformOutcome, WasmExecutor,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -31,7 +31,8 @@ pub const DEFAULT_PIPELINE_FUEL: u64 = 1_000_000_000;
 /// guest-memory reservation of each compiled engine, so this admits roughly
 /// sixteen 64 MiB components before evicting least-recently-used entries.
 pub const DEFAULT_COMPILE_CACHE_MAX_WEIGHT: usize = 1024 * 1024 * 1024;
-pub(crate) const TRANSFORMER_WORLD: &str = "maskura:plugin/transformer@0.1.0";
+pub const TRANSFORMER_WORLD: &str = "maskura:plugin/transformer@0.1.0";
+pub const OBJECT_WORLD: &str = "maskura:plugin/object-transformer@0.1.0";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct PluginInfo {
@@ -57,7 +58,11 @@ struct Plugin {
     world_version: String,
     component_hash: String,
     capabilities: PluginCapabilities,
-    engine: Arc<FilterEngine>,
+    /// Transformer-world components carry a record pipeline engine;
+    /// object-world components carry an object engine instead. Exactly one
+    /// field is `Some` per catalog entry.
+    engine: Option<Arc<FilterEngine>>,
+    object_engine: Option<Arc<ObjectFilterEngine>>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +100,56 @@ struct RegistryState {
     cache_order: VecDeque<String>,
     cache_weight: usize,
     cache_max_weight: usize,
+    /// Object-transformer engines keyed by component digest. Catalog-pinned
+    /// digests (plugins holding an `object_engine`) are never evicted;
+    /// request-only entries are bounded by the LRU order below.
+    object_engines: HashMap<String, Arc<ObjectFilterEngine>>,
+    object_cache_order: VecDeque<String>,
+}
+
+/// Maximum compiled object engines retained for request-only components.
+const MAX_CACHED_OBJECT_ENGINES: usize = 32;
+
+fn touch_object_cache(state: &mut RegistryState, component_hash: &str) {
+    if let Some(pos) = state
+        .object_cache_order
+        .iter()
+        .position(|hash| hash == component_hash)
+    {
+        state.object_cache_order.remove(pos);
+    }
+    state
+        .object_cache_order
+        .push_back(component_hash.to_string());
+}
+
+fn evict_object_engines(state: &mut RegistryState) {
+    let referenced: HashSet<&str> = state
+        .plugins
+        .values()
+        .filter(|plugin| plugin.object_engine.is_some())
+        .map(|plugin| plugin.component_hash.as_str())
+        .collect();
+    while state.object_engines.len() > MAX_CACHED_OBJECT_ENGINES {
+        let Some(victim) = state
+            .object_cache_order
+            .iter()
+            .find(|hash| {
+                !referenced.contains(hash.as_str()) && state.object_engines.contains_key(*hash)
+            })
+            .cloned()
+        else {
+            break;
+        };
+        if let Some(pos) = state
+            .object_cache_order
+            .iter()
+            .position(|hash| hash == &victim)
+        {
+            state.object_cache_order.remove(pos);
+        }
+        state.object_engines.remove(&victim);
+    }
 }
 
 fn touch_cache_entry(state: &mut RegistryState, component_hash: &str) {
@@ -152,9 +207,22 @@ struct SnapshotPlugin {
     engine: Option<Arc<FilterEngine>>,
 }
 
+/// Compiled object-transformer engine bound into a snapshot's dedicated
+/// object-encryption slot. Normal snapshots never carry one.
+#[derive(Clone)]
+struct ObjectSnapshotPlugin {
+    component_hash: String,
+    config_json: Option<String>,
+    engine: Arc<ObjectFilterEngine>,
+}
+
 #[derive(Clone)]
 pub struct PipelineSnapshot {
     plugins: Vec<SnapshotPlugin>,
+    /// Whole-object encryption slot: exactly one compiled object-world
+    /// engine for encrypted write resolutions, `None` otherwise. Record
+    /// session starts reject a snapshot that carries a slot.
+    object: Option<ObjectSnapshotPlugin>,
     limits: PipelineLimits,
     executor: Arc<WasmExecutor>,
     /// Canonical fingerprint of the resolved chain, when produced by a
@@ -165,8 +233,18 @@ pub struct PipelineSnapshot {
 }
 
 impl PipelineSnapshot {
-    pub(crate) fn max_wall_time(&self) -> Duration {
+    pub fn max_wall_time(&self) -> Duration {
         self.limits.max_wall_time
+    }
+
+    /// Canonical encryption config of the object slot (frozen in the
+    /// resolution fingerprint), `None` for non-encrypted snapshots.
+    pub fn encryption_config(&self) -> Option<&str> {
+        self.object.as_ref()?.config_json.as_deref()
+    }
+
+    pub fn max_output_bytes(&self) -> u64 {
+        self.limits.max_output_bytes
     }
     /// COGS evidence for the executed pipeline, if a revision was resolved.
     pub fn pipeline_evidence(
@@ -188,7 +266,18 @@ impl PipelineSnapshot {
                 config_json: None,
                 capabilities: plugin.capabilities,
                 sensitive_grant: SensitiveGrant::NONE,
+                world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             })
+            .chain(self.object.iter().map(|object| PipelineStep {
+                component_hash: object.component_hash.clone(),
+                plugin_version_id: None,
+                enabled: true,
+                version: None,
+                config_json: None,
+                capabilities: PluginCapabilities::default(),
+                sensitive_grant: SensitiveGrant::NONE,
+                world: crate::plugin_registry::OBJECT_WORLD.to_string(),
+            }))
             .collect::<Vec<_>>();
         Some(crate::control::PipelineEvidence {
             revision: revision.to_string(),
@@ -452,12 +541,68 @@ impl PluginRegistry {
         semver::Version::parse(version).map_err(|error| {
             anyhow::anyhow!("plugin {name:?} has invalid version {version:?}: {error}")
         })?;
-        if world_version != TRANSFORMER_WORLD {
+        if world_version != TRANSFORMER_WORLD && world_version != OBJECT_WORLD {
             anyhow::bail!(
-                "plugin {name:?} uses unsupported world {world_version:?}; expected {TRANSFORMER_WORLD:?}"
+                "plugin {name:?} uses unsupported world {world_version:?}; expected {TRANSFORMER_WORLD:?} or {OBJECT_WORLD:?}"
             );
         }
         let component_hash = hex::encode(Sha256::digest(component_bytes));
+        let id = Uuid::new_v4().to_string();
+        let info = PluginInfo {
+            id: id.clone(),
+            name: name.to_string(),
+            version: version.to_string(),
+            enabled: true,
+            description: String::new(),
+        };
+        if world_version == OBJECT_WORLD {
+            let mut state = self.state.write().unwrap();
+            let engine = match state.object_engines.get(&component_hash) {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    drop(state);
+                    // Compile outside the registry lock (mirrors transformer
+                    // imports).
+                    let engine = Arc::new(
+                        ObjectFilterEngine::with_pipeline_fuel(component_bytes, self.fuel)
+                            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+                    );
+                    engine
+                        .validate_object_world()
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    state = self.state.write().unwrap();
+                    let existing = state
+                        .object_engines
+                        .get(&component_hash)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::clone(&engine));
+                    if Arc::ptr_eq(&existing, &engine) {
+                        state
+                            .object_engines
+                            .insert(component_hash.clone(), engine.clone());
+                    }
+                    engine
+                }
+            };
+            touch_object_cache(&mut state, &component_hash);
+            evict_object_engines(&mut state);
+            state.plugins.insert(
+                id.clone(),
+                Plugin {
+                    info: info.clone(),
+                    catalog_source: source,
+                    catalog_name: name.to_string(),
+                    world_version: world_version.to_string(),
+                    component_hash,
+                    capabilities,
+                    engine: None,
+                    object_engine: Some(engine),
+                },
+            );
+            state.order.push(id);
+            state.catalog_generation = state.catalog_generation.saturating_add(1);
+            return Ok(info);
+        }
         let candidate = match self.cached_engine(&component_hash) {
             Some((engine, registered)) => {
                 if registered != capabilities {
@@ -474,14 +619,6 @@ impl PluginRegistry {
                 engine.validate_transformer_world()?;
                 engine
             }
-        };
-        let id = Uuid::new_v4().to_string();
-        let info = PluginInfo {
-            id: id.clone(),
-            name: name.to_string(),
-            version: version.to_string(),
-            enabled: true,
-            description: String::new(),
         };
         let mut state = self.state.write().unwrap();
         // Cache insertion and catalog pinning are one transaction. No
@@ -517,7 +654,8 @@ impl PluginRegistry {
                 world_version: world_version.to_string(),
                 component_hash,
                 capabilities,
-                engine,
+                engine: Some(engine),
+                object_engine: None,
             },
         );
         state.order.push(id);
@@ -647,7 +785,7 @@ impl PluginRegistry {
             .unwrap()
             .plugins
             .get(id)
-            .map(|plugin| Arc::clone(&plugin.engine))
+            .and_then(|plugin| plugin.engine.clone())
     }
 
     /// Look up a compiled engine by component digest, refreshing LRU recency.
@@ -722,11 +860,26 @@ impl PluginRegistry {
     /// Snapshot builder over an immutable [`PipelineResolution`]. Missing
     /// component bytes are fetched through `source`, hash-verified, compiled
     /// outside the registry lock, and cached for the process lifetime budget.
+    /// Encrypted resolutions take the dedicated object-slot path; normal
+    /// resolutions reject object-world steps outright.
     pub async fn snapshot_for(
         &self,
         resolution: &PipelineResolution,
         source: &dyn ComponentSource,
     ) -> Result<PipelineSnapshot, MaskuraError> {
+        if resolution.scope == crate::pipeline::PipelineScope::Encrypted {
+            return self.snapshot_for_encrypted(resolution, source).await;
+        }
+        if resolution
+            .steps
+            .iter()
+            .any(|step| step.world == OBJECT_WORLD)
+        {
+            return Err(MaskuraError::new(
+                codes::CONFIG_INVALID,
+                "object-world steps are invalid in normal resolutions",
+            ));
+        }
         if pipeline_requires_passthrough(resolution) {
             return Err(MaskuraError::new(
                 codes::CONFIG_INVALID,
@@ -754,12 +907,113 @@ impl PluginRegistry {
         }
         PipelineSnapshot {
             plugins,
+            object: None,
             limits,
             executor: Arc::clone(&self.executor),
             fingerprint: Some(resolution.locator.fingerprint.clone()),
             revision: Some(resolution.locator.revision.clone()),
         }
         .constrained(self.pipeline_limits)
+    }
+
+    /// Build the object-encryption snapshot. Writes carry exactly one
+    /// compiled object engine; reads are raw passthrough and compile no
+    /// engine (nothing executes on a ciphertext read).
+    async fn snapshot_for_encrypted(
+        &self,
+        resolution: &PipelineResolution,
+        source: &dyn ComponentSource,
+    ) -> Result<PipelineSnapshot, MaskuraError> {
+        let limits = resolution.limits.validate()?;
+        let object = match resolution.steps.as_slice() {
+            [] => {
+                if !resolution.explicit_passthrough {
+                    return Err(MaskuraError::new(
+                        codes::CONFIG_INVALID,
+                        "encrypted read resolutions must be explicit passthrough",
+                    ));
+                }
+                None
+            }
+            [step] => {
+                if step.world != OBJECT_WORLD {
+                    return Err(MaskuraError::new(
+                        codes::CONFIG_INVALID,
+                        "encrypted write steps must use the object world",
+                    ));
+                }
+                let engine = self.object_engine_for(step, source).await?;
+                Some(ObjectSnapshotPlugin {
+                    component_hash: step.component_hash.clone(),
+                    config_json: step.config_json.clone(),
+                    engine,
+                })
+            }
+            _ => {
+                return Err(MaskuraError::new(
+                    codes::CONFIG_INVALID,
+                    "encrypted resolutions carry at most one step",
+                ));
+            }
+        };
+        PipelineSnapshot {
+            plugins: Vec::new(),
+            object,
+            limits,
+            executor: Arc::clone(&self.executor),
+            fingerprint: Some(resolution.locator.fingerprint.clone()),
+            revision: Some(resolution.locator.revision.clone()),
+        }
+        .constrained(self.pipeline_limits)
+    }
+
+    async fn object_engine_for(
+        &self,
+        step: &PipelineStep,
+        source: &dyn ComponentSource,
+    ) -> Result<Arc<ObjectFilterEngine>, MaskuraError> {
+        if let Some(engine) = self.cached_object_engine(&step.component_hash) {
+            return Ok(engine);
+        }
+        let bytes = source.load(&step.component_hash).await?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual != step.component_hash {
+            return Err(MaskuraError::new(
+                codes::WASM_INIT,
+                format!(
+                    "component {} digest mismatch after fetch",
+                    step.component_hash
+                ),
+            ));
+        }
+        let engine = Arc::new(
+            ObjectFilterEngine::with_pipeline_fuel(&bytes, self.fuel).map_err(|error| {
+                MaskuraError::new(
+                    codes::WASM_INIT,
+                    format!(
+                        "component {} failed to compile: {error}",
+                        step.component_hash
+                    ),
+                )
+            })?,
+        );
+        engine.validate_object_world()?;
+        let mut state = self.state.write().unwrap();
+        let engine = state
+            .object_engines
+            .entry(step.component_hash.clone())
+            .or_insert_with(|| Arc::clone(&engine))
+            .clone();
+        touch_object_cache(&mut state, &step.component_hash);
+        evict_object_engines(&mut state);
+        Ok(engine)
+    }
+
+    fn cached_object_engine(&self, component_hash: &str) -> Option<Arc<ObjectFilterEngine>> {
+        let mut state = self.state.write().unwrap();
+        let engine = state.object_engines.get(component_hash).cloned()?;
+        touch_object_cache(&mut state, component_hash);
+        Some(engine)
     }
 
     async fn engine_for(
@@ -810,13 +1064,15 @@ impl PluginRegistry {
     }
 
     /// Ordered enabled catalog entries for the static/self-hosted resolver.
+    /// Object-world plugins never enter catalog-order pipelines; they execute
+    /// only through policy-selected encrypted resolutions.
     pub(crate) fn enabled_catalog(&self) -> Vec<(PluginInfo, String, PluginCapabilities)> {
         let state = self.state.read().unwrap();
         state
             .order
             .iter()
             .filter_map(|id| state.plugins.get(id))
-            .filter(|plugin| plugin.info.enabled)
+            .filter(|plugin| plugin.info.enabled && plugin.world_version == TRANSFORMER_WORLD)
             .map(|plugin| {
                 (
                     plugin.info.clone(),
@@ -837,7 +1093,7 @@ impl PluginRegistry {
             .order
             .iter()
             .filter_map(|id| state.plugins.get(id))
-            .filter(|plugin| plugin.info.enabled)
+            .filter(|plugin| plugin.info.enabled && plugin.world_version == TRANSFORMER_WORLD)
             .map(|plugin| SnapshotPlugin {
                 info: plugin.info.clone(),
                 component_hash: plugin.component_hash.clone(),
@@ -845,11 +1101,17 @@ impl PluginRegistry {
                 config_json: None,
                 capabilities: plugin.capabilities,
                 sensitive_grant: SensitiveGrant::ALL,
-                engine: Some(Arc::clone(&plugin.engine)),
+                engine: Some(Arc::clone(
+                    plugin
+                        .engine
+                        .as_ref()
+                        .expect("transformer catalog plugins carry a record engine"),
+                )),
             })
             .collect();
         PipelineSnapshot {
             plugins,
+            object: None,
             limits: self.pipeline_limits,
             executor: Arc::clone(&self.executor),
             fingerprint: None,
@@ -1006,11 +1268,16 @@ impl PipelineSnapshot {
     }
 
     pub fn component_hashes(&self) -> Vec<&str> {
-        self.plugins
+        let mut hashes: Vec<&str> = self
+            .plugins
             .iter()
             .filter(|plugin| plugin.enabled)
             .map(|plugin| plugin.component_hash.as_str())
-            .collect()
+            .collect();
+        if let Some(object) = self.object.as_ref() {
+            hashes.push(object.component_hash.as_str());
+        }
+        hashes
     }
 
     pub fn capabilities(&self) -> Vec<PluginCapabilities> {
@@ -1022,7 +1289,8 @@ impl PipelineSnapshot {
     }
 
     pub fn guest_memory_reservation(&self) -> Result<usize, MaskuraError> {
-        self.plugins
+        let base = self
+            .plugins
             .iter()
             .filter(|plugin| plugin.enabled)
             .try_fold(0usize, |total, plugin| {
@@ -1040,7 +1308,18 @@ impl PipelineSnapshot {
                             "Wasm guest-memory reservation overflow",
                         )
                     })
-            })
+            })?;
+        match self.object.as_ref() {
+            Some(object) => base
+                .checked_add(object.engine.guest_memory_limit())
+                .ok_or_else(|| {
+                    MaskuraError::new(
+                        codes::WASM_ADMISSION,
+                        "Wasm guest-memory reservation overflow",
+                    )
+                }),
+            None => Ok(base),
+        }
     }
 
     pub fn start_session(
@@ -1061,6 +1340,12 @@ impl PipelineSnapshot {
         cancellation: CancellationToken,
         requested_deadline: Instant,
     ) -> Result<PipelineSession, MaskuraError> {
+        if self.object.is_some() {
+            return Err(MaskuraError::new(
+                codes::CONFIG_INVALID,
+                "record sessions cannot start on an object-encryption snapshot",
+            ));
+        }
         let enabled_plugins = self.plugins.iter().filter(|plugin| plugin.enabled).count();
         if enabled_plugins > self.limits.max_plugins {
             return Err(limit_error(
@@ -1229,6 +1514,141 @@ impl PipelineSnapshot {
             }
         }
     }
+
+    /// Start a whole-object encryption session on the snapshot's object slot
+    /// using the same bounded executor, guest-memory reservation, fuel,
+    /// deadline, and cancellation controls as streaming sessions. Returns the
+    /// complete envelope header produced by `begin` plus the running session.
+    pub async fn start_object_session(
+        self,
+        context: maskura_wasm_runtime::ObjectContext,
+        chunk_size: usize,
+        cancellation: CancellationToken,
+    ) -> Result<(Vec<u8>, StreamingObjectSession), MaskuraError> {
+        let deadline = Instant::now() + self.limits.max_wall_time;
+        self.start_object_session_with_deadline(context, chunk_size, cancellation, deadline)
+            .await
+    }
+
+    pub async fn start_object_session_with_deadline(
+        self,
+        context: maskura_wasm_runtime::ObjectContext,
+        chunk_size: usize,
+        cancellation: CancellationToken,
+        requested_deadline: Instant,
+    ) -> Result<(Vec<u8>, StreamingObjectSession), MaskuraError> {
+        let object = self.object.clone().ok_or_else(|| {
+            MaskuraError::new(
+                codes::CONFIG_INVALID,
+                "object sessions require an object-encryption snapshot",
+            )
+        })?;
+        // The plugin configuration is frozen in the fingerprinted resolution;
+        // callers cannot substitute one at session start.
+        let context = maskura_wasm_runtime::ObjectContext {
+            config_json: object.config_json.clone(),
+            ..context
+        };
+        let object_deadline = requested_deadline.min(Instant::now() + self.limits.max_wall_time);
+        let reservation = self.guest_memory_reservation()?;
+        let executor = Arc::clone(&self.executor);
+        let task_cancellation = cancellation.clone();
+        let executor_cancellation = cancellation.clone();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (started_sender, started_receiver) = oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            executor.execute_until(
+                reservation,
+                &executor_cancellation,
+                object_deadline,
+                move || {
+                    let startup = object.engine.start_session_with_deadline(
+                        &context,
+                        task_cancellation,
+                        chunk_size,
+                        object_deadline,
+                    );
+                    let (mut session, header) = match startup {
+                        Ok(started) => started,
+                        Err(error) => {
+                            let _ = started_sender.send(Err(error));
+                            return Ok(());
+                        }
+                    };
+                    let _ = started_sender.send(Ok(header));
+                    while let Some(command) = receiver.blocking_recv() {
+                        match command {
+                            ObjectCommand::Update(chunk, response) => {
+                                match session.update(&chunk) {
+                                    Ok(output) => {
+                                        let _ = response.send(Ok(output));
+                                    }
+                                    Err(error) => {
+                                        let _ = response.send(Err(error));
+                                        break;
+                                    }
+                                }
+                            }
+                            ObjectCommand::Finish(response) => {
+                                let result = session
+                                    .finish()
+                                    .map(|output| (output, session.fuel_consumed()));
+                                let _ = response.send(result);
+                                break;
+                            }
+                            ObjectCommand::Cancel => break,
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+        });
+        let started = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(object_deadline),
+            started_receiver,
+        )
+        .await;
+        match started {
+            Ok(Ok(Ok(header))) => {
+                let watchdog =
+                    spawn_object_deadline_watchdog(&sender, cancellation.clone(), object_deadline);
+                Ok((
+                    header,
+                    StreamingObjectSession {
+                        sender: Some(sender),
+                        cancellation,
+                        task: Some(task),
+                        watchdog: Some(watchdog),
+                        object_deadline,
+                    },
+                ))
+            }
+            Ok(Ok(Err(error))) => {
+                cancellation.cancel();
+                drop(sender);
+                let _ = task.await;
+                Err(error)
+            }
+            Err(_) => {
+                cancellation.cancel();
+                drop(sender);
+                let _ = task.await;
+                Err(deadline_error())
+            }
+            Ok(Err(_)) => {
+                cancellation.cancel();
+                drop(sender);
+                match task.await {
+                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(())) => Err(MaskuraError::new(
+                        codes::INTERNAL,
+                        "Wasm object session stopped before startup",
+                    )),
+                    Err(error) => Err(MaskuraError::new(codes::INTERNAL, error.to_string())),
+                }
+            }
+        }
+    }
 }
 
 impl StreamingPipelineSession {
@@ -1344,6 +1764,154 @@ impl Drop for StreamingPipelineSession {
             watchdog.abort();
         }
     }
+}
+
+enum ObjectCommand {
+    Update(Vec<u8>, oneshot::Sender<Result<Vec<u8>, MaskuraError>>),
+    Finish(oneshot::Sender<Result<(Vec<u8>, u64), MaskuraError>>),
+    Cancel,
+}
+
+/// Async handle driving a `PipelineSnapshot::start_object_session` worker,
+/// mirroring `StreamingPipelineSession` controls (deadline watchdog,
+/// cancellation, single-finish semantics).
+pub struct StreamingObjectSession {
+    sender: Option<mpsc::Sender<ObjectCommand>>,
+    cancellation: CancellationToken,
+    task: Option<tokio::task::JoinHandle<Result<(), MaskuraError>>>,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+    object_deadline: Instant,
+}
+
+impl StreamingObjectSession {
+    pub async fn update(&mut self, chunk: Vec<u8>) -> Result<Vec<u8>, MaskuraError> {
+        let (response_sender, response_receiver) = oneshot::channel();
+        let sender = self.sender.as_ref().ok_or_else(pipeline_stopped)?;
+        let deadline = tokio::time::Instant::from_std(self.object_deadline);
+        let send = tokio::time::timeout_at(
+            deadline,
+            sender.send(ObjectCommand::Update(chunk, response_sender)),
+        )
+        .await;
+        let send_error = match send {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(pipeline_stopped()),
+            Err(_) => Some(deadline_error()),
+        };
+        if let Some(error) = send_error {
+            let _ = self.abort_and_wait().await;
+            return Err(error);
+        }
+        let result = match tokio::time::timeout_at(deadline, response_receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(pipeline_stopped()),
+            Err(_) => Err(deadline_error()),
+        };
+        if result.is_err() {
+            let _ = self.abort_and_wait().await;
+        }
+        result
+    }
+
+    /// Returns the final frame bytes and cumulative fuel consumed.
+    pub async fn finish(mut self) -> Result<(Vec<u8>, u64), MaskuraError> {
+        let (response_sender, response_receiver) = oneshot::channel();
+        let Some(sender) = self.sender.take() else {
+            let _ = self.abort_and_wait().await;
+            return Err(pipeline_stopped());
+        };
+        let deadline = tokio::time::Instant::from_std(self.object_deadline);
+        let send = tokio::time::timeout_at(
+            deadline,
+            sender.send(ObjectCommand::Finish(response_sender)),
+        )
+        .await;
+        let send_error = match send {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(pipeline_stopped()),
+            Err(_) => Some(deadline_error()),
+        };
+        if let Some(error) = send_error {
+            drop(sender);
+            let _ = self.abort_and_wait().await;
+            return Err(error);
+        }
+        drop(sender);
+        let result = match tokio::time::timeout_at(deadline, response_receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(pipeline_stopped()),
+            Err(_) => Err(deadline_error()),
+        };
+        if result.is_err() {
+            self.cancellation.cancel();
+        }
+        let wait = self.wait().await;
+        if result.is_ok() {
+            wait?;
+        }
+        result
+    }
+
+    pub async fn cancel_and_wait(mut self) -> Result<(), MaskuraError> {
+        self.abort_and_wait().await
+    }
+
+    async fn abort_and_wait(&mut self) -> Result<(), MaskuraError> {
+        self.cancellation.cancel();
+        self.sender.take();
+        self.stop_watchdog().await;
+        match self.wait_task().await {
+            Err(error) if error.code() == codes::WASM_CANCELLED => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn wait(&mut self) -> Result<(), MaskuraError> {
+        let result = self.wait_task().await;
+        self.stop_watchdog().await;
+        result
+    }
+
+    async fn wait_task(&mut self) -> Result<(), MaskuraError> {
+        match self.task.take() {
+            Some(task) => task
+                .await
+                .map_err(|error| MaskuraError::new(codes::INTERNAL, error.to_string()))?,
+            None => Ok(()),
+        }
+    }
+
+    async fn stop_watchdog(&mut self) {
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+            let _ = watchdog.await;
+        }
+    }
+}
+
+impl Drop for StreamingObjectSession {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        self.sender.take();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
+    }
+}
+
+fn spawn_object_deadline_watchdog(
+    sender: &mpsc::Sender<ObjectCommand>,
+    cancellation: CancellationToken,
+    object_deadline: Instant,
+) -> tokio::task::JoinHandle<()> {
+    let sender = sender.downgrade();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(object_deadline)).await;
+        cancellation.cancel();
+        if let Some(sender) = sender.upgrade() {
+            let _ = sender.send(ObjectCommand::Cancel).await;
+        }
+    })
 }
 
 fn spawn_deadline_watchdog(
@@ -2611,6 +3179,7 @@ mod tests {
     async fn snapshot_for_rejects_empty_chain_without_explicit_passthrough() {
         let registry = PluginRegistry::new();
         let resolution = PipelineResolution {
+            scope: crate::pipeline::PipelineScope::Normal,
             locator: crate::pipeline::PipelineLocator {
                 revision: "test".to_string(),
                 fingerprint: "deadbeef".to_string(),
@@ -2638,6 +3207,7 @@ mod tests {
                 fingerprint: "deadbeef".to_string(),
                 assignment_id: None,
             },
+            scope: crate::pipeline::PipelineScope::Normal,
             steps: vec![PipelineStep {
                 component_hash: "unavailable-disabled-component".to_string(),
                 plugin_version_id: None,
@@ -2646,6 +3216,7 @@ mod tests {
                 config_json: None,
                 capabilities: PluginCapabilities::default(),
                 sensitive_grant: SensitiveGrant::NONE,
+                world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             }],
             policy_generation: None,
             explicit_passthrough: false,
@@ -2672,6 +3243,7 @@ mod tests {
             policy_generation: None,
             explicit_passthrough: true,
             limits: PipelineLimits::default(),
+            scope: crate::pipeline::PipelineScope::Normal,
         };
         let snapshot = registry
             .snapshot_for(&resolution, &registry)
@@ -2703,6 +3275,7 @@ mod tests {
             policy_generation: None,
             explicit_passthrough: true,
             limits: PipelineLimits::default(),
+            scope: crate::pipeline::PipelineScope::Normal,
         };
 
         let snapshot = registry.snapshot_for(&resolution, &registry).await.unwrap();
@@ -2717,6 +3290,7 @@ mod tests {
             component_hash: "bogus-not-a-real-sha256".to_string(),
             plugin_version_id: None,
             enabled: true,
+            world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             version: None,
             config_json: None,
             capabilities: PluginCapabilities::default(),
@@ -2732,6 +3306,7 @@ mod tests {
             policy_generation: None,
             explicit_passthrough: false,
             limits: PipelineLimits::default(),
+            scope: crate::pipeline::PipelineScope::Normal,
         };
         let error = registry
             .snapshot_for(&resolution, &registry)
@@ -2780,6 +3355,7 @@ mod tests {
         let digest = hex::encode(Sha256::digest(&bytes));
         let step = PipelineStep {
             component_hash: digest,
+            world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             plugin_version_id: None,
             enabled: true,
             version: Some("1.0.0".to_string()),
@@ -2797,6 +3373,7 @@ mod tests {
             policy_generation: None,
             explicit_passthrough: false,
             limits: PipelineLimits::default(),
+            scope: crate::pipeline::PipelineScope::Normal,
         };
         let source = Arc::new(StaticComponentSource {
             bytes: Arc::new(bytes),
@@ -2832,10 +3409,12 @@ mod tests {
                 config_json: Some(r#"{"region":"eu"}"#.to_string()),
                 capabilities: PluginCapabilities::default(),
                 sensitive_grant: SensitiveGrant::NONE,
+                world: crate::plugin_registry::TRANSFORMER_WORLD.to_string(),
             }],
             policy_generation: None,
             explicit_passthrough: false,
             limits: PipelineLimits::default(),
+            scope: crate::pipeline::PipelineScope::Normal,
         };
         let source = StaticComponentSource {
             bytes: Arc::new(bytes),
@@ -2865,6 +3444,293 @@ mod tests {
     impl ComponentSource for StaticComponentSource {
         async fn load(&self, _component_hash: &str) -> Result<Bytes, MaskuraError> {
             Ok(Bytes::from(self.bytes.as_ref().clone()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod object_slot_tests {
+    use super::*;
+    use crate::pipeline::{
+        PipelineLocator, PipelineScope, resolution_fingerprint, resolution_fingerprint_scoped,
+    };
+
+    fn official_object_component() -> Vec<u8> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("components")
+            .join("whole-object-encrypt.component.wasm");
+        std::fs::read(path).expect("whole-object-encrypt.component.wasm; run just build-plugins")
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn encrypted_resolution(
+        bytes: &[u8],
+        direction: crate::pipeline::PipelineDirection,
+    ) -> PipelineResolution {
+        encrypted_resolution_with(
+            bytes,
+            direction,
+            r#"{"chunk_size":1048576,"key_id":"team-2026-01","public_key":"-----BEGIN MASKURA HYBRID PUBLIC KEY-----\nAAAA\n-----END MASKURA HYBRID PUBLIC KEY-----"}"#,
+        )
+    }
+
+    fn encrypted_resolution_with(
+        bytes: &[u8],
+        direction: crate::pipeline::PipelineDirection,
+        config_json: &str,
+    ) -> PipelineResolution {
+        let limits = PipelineLimits::default();
+        let steps = if direction == crate::pipeline::PipelineDirection::Write {
+            vec![PipelineStep {
+                component_hash: digest(bytes),
+                plugin_version_id: None,
+                enabled: true,
+                version: Some("1.0.0".to_string()),
+                config_json: Some(config_json.to_string()),
+                capabilities: PluginCapabilities::default(),
+                sensitive_grant: SensitiveGrant {
+                    entropy_seed: true,
+                    ..SensitiveGrant::NONE
+                },
+                world: OBJECT_WORLD.to_string(),
+            }]
+        } else {
+            Vec::new()
+        };
+        let explicit_passthrough = direction == crate::pipeline::PipelineDirection::Read;
+        let fingerprint = resolution_fingerprint_scoped(
+            direction,
+            "enc-revision",
+            &steps,
+            explicit_passthrough,
+            limits,
+            None,
+            None,
+            PipelineScope::Encrypted,
+        );
+        PipelineResolution {
+            locator: PipelineLocator {
+                revision: "enc-revision".to_string(),
+                fingerprint,
+                assignment_id: None,
+            },
+            steps,
+            policy_generation: None,
+            explicit_passthrough,
+            limits,
+            scope: PipelineScope::Encrypted,
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_write_snapshot_compiles_the_object_slot() {
+        let bytes = official_object_component();
+        let registry = PluginRegistry::new();
+        registry
+            .import_with_catalog_metadata(
+                "whole-object-encrypt",
+                &bytes,
+                PluginCapabilities::default(),
+                None,
+                "1.0.0",
+                OBJECT_WORLD,
+            )
+            .unwrap();
+        let resolution = encrypted_resolution(&bytes, crate::pipeline::PipelineDirection::Write);
+        let snapshot = registry
+            .snapshot_for(&resolution, &registry)
+            .await
+            .expect("policy resolution compiles the object engine");
+        assert!(snapshot.plugins.is_empty());
+        assert_eq!(snapshot.component_hashes(), vec![digest(&bytes).as_str()]);
+        let evidence = snapshot
+            .pipeline_evidence(10, 1, "none")
+            .expect("fingerprinted snapshot produces evidence");
+        assert_eq!(
+            evidence.components,
+            component_digest_evidence(&resolution.steps)
+        );
+        assert!(snapshot.guest_memory_reservation().unwrap() > 0);
+        // Record sessions cannot run on an object-encryption snapshot.
+        let record_session = maskura_wasm_runtime::Session {
+            format: "text".to_string(),
+            content_type: "text/plain".to_string(),
+            policy_version: 1,
+            operation: maskura_wasm_runtime::Operation::Write,
+            config_json: None,
+            public_key_pem: None,
+            stable_key: None,
+            stable_fields: None,
+        };
+        let error = match snapshot
+            .clone()
+            .start_session(&record_session, CancellationToken::new())
+        {
+            Ok(_) => panic!("record sessions must reject the object slot"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), codes::CONFIG_INVALID);
+        let error = match snapshot
+            .start_streaming_session(record_session, CancellationToken::new())
+            .await
+        {
+            Ok(_) => panic!("streaming record sessions must reject the object slot"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), codes::CONFIG_INVALID);
+    }
+
+    #[tokio::test]
+    async fn encrypted_read_snapshot_compiles_no_engine() {
+        let registry = PluginRegistry::new();
+        let resolution = encrypted_resolution(
+            &official_object_component(),
+            crate::pipeline::PipelineDirection::Read,
+        );
+        // Reads never execute Wasm, so the component need not even exist.
+        let snapshot = registry
+            .snapshot_for(&resolution, &registry)
+            .await
+            .expect("encrypted reads are raw passthrough snapshots");
+        assert!(snapshot.plugins.is_empty());
+        assert!(snapshot.component_hashes().is_empty());
+        assert_eq!(snapshot.guest_memory_reservation().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn normal_snapshot_rejects_object_world_steps() {
+        let bytes = official_object_component();
+        let registry = PluginRegistry::new();
+        let mut resolution =
+            encrypted_resolution(&bytes, crate::pipeline::PipelineDirection::Write);
+        resolution.scope = PipelineScope::Normal;
+        // Recompute the digest for the tampered scope so only the shape check
+        // can fail (proving shape runs first).
+        resolution.locator.fingerprint = resolution_fingerprint(
+            crate::pipeline::PipelineDirection::Write,
+            &resolution.steps,
+            false,
+            resolution.limits,
+        );
+        let error = match registry.snapshot_for(&resolution, &registry).await {
+            Ok(_) => panic!("normal snapshots reject object steps"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), codes::CONFIG_INVALID);
+    }
+
+    #[test]
+    fn catalog_pipelines_exclude_object_world_plugins() {
+        let bytes = official_object_component();
+        let registry = PluginRegistry::new();
+        registry
+            .import_with_catalog_metadata(
+                "whole-object-encrypt",
+                &bytes,
+                PluginCapabilities::default(),
+                None,
+                "1.0.0",
+                OBJECT_WORLD,
+            )
+            .unwrap();
+        assert!(registry.enabled_catalog().is_empty());
+        let snapshot = registry.snapshot();
+        assert!(snapshot.plugins.is_empty());
+        assert!(snapshot.component_hashes().is_empty());
+        // Catalog metadata still records the object world for policy lookups.
+        let records = registry.catalog_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].world_version, OBJECT_WORLD);
+    }
+
+    #[tokio::test]
+    async fn start_object_session_matches_the_shared_vectors() {
+        use maskura_object_crypto::envelope::MIN_CHUNK_SIZE;
+
+        let bytes = official_object_component();
+        let registry = PluginRegistry::new();
+        registry
+            .import_with_catalog_metadata(
+                "whole-object-encrypt",
+                &bytes,
+                PluginCapabilities::default(),
+                None,
+                "1.0.0",
+                OBJECT_WORLD,
+            )
+            .unwrap();
+
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("object-crypto")
+            .join("tests")
+            .join("fixtures")
+            .join("whole-object-vectors.json");
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture_path).unwrap()).unwrap();
+        let chunk = MIN_CHUNK_SIZE as usize;
+        for case in document["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let config = serde_json::json!({
+                "chunk_size": chunk,
+                "key_id": case["key_id"].as_str().unwrap(),
+                "public_key": document["recipient"]["public_pem"].as_str().unwrap().trim(),
+            });
+            let snapshot = registry
+                .snapshot_for(
+                    &encrypted_resolution_with(
+                        &bytes,
+                        crate::pipeline::PipelineDirection::Write,
+                        &config.to_string(),
+                    ),
+                    &registry,
+                )
+                .await
+                .unwrap();
+            let seed = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                case["seed_b64"].as_str().unwrap(),
+            )
+            .unwrap();
+            let context = maskura_wasm_runtime::ObjectContext {
+                format: "binary".to_string(),
+                content_type: "application/octet-stream".to_string(),
+                policy_version: 0,
+                operation: maskura_wasm_runtime::ObjectOperation::Write,
+                // Even a hostile caller config is replaced by the frozen one.
+                config_json: Some(
+                    r#"{"chunk_size":65536,"key_id":"evil","public_key":"x"}"#.to_string(),
+                ),
+                public_key_pem: None,
+                entropy_seed: seed.try_into().expect("32-byte vector seed"),
+            };
+            let (mut out, mut object_session) = snapshot
+                .clone()
+                .start_object_session(context, chunk, CancellationToken::new())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plaintext = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                case["plaintext_b64"].as_str().unwrap(),
+            )
+            .unwrap();
+            for slice in plaintext.chunks(chunk) {
+                out.extend(object_session.update(slice.to_vec()).await.unwrap());
+            }
+            let (tail, _fuel) = object_session.finish().await.unwrap();
+            out.extend(tail);
+            let expected = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                case["ciphertext_b64"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(out, expected, "{name}: snapshot path drifted from vectors");
         }
     }
 }

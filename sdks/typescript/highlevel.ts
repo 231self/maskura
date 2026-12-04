@@ -14,6 +14,16 @@ const KDF_INFO = new TextEncoder().encode("maskura/hybrid/envelope-dek/v1");
 const X25519_KEY_LEN = 32;
 const MLKEM_CIPHERTEXT_LEN = 1088;
 const MLKEM_SEED_LEN = 64;
+const OBJECT_MAGIC = [0x4d, 0x53, 0x4b, 0x55, 0x52, 0x41]; // "MSKURA"
+const OBJECT_VERSION = [0x30, 0x31]; // "01"
+const WHOLE_OBJECT_KDF_INFO = new TextEncoder().encode(
+  "maskura/hybrid/whole-object-dek/v1",
+);
+const OBJECT_FIXED_HEADER = 1173;
+const OBJECT_MAX_HEADER = 4096;
+const OBJECT_TAG_LEN = 16;
+const OBJECT_MIN_CHUNK = 65536;
+const OBJECT_MAX_CHUNK = 4 * 1024 * 1024;
 
 export interface MaskuraClientOptions {
   endpoint: string;
@@ -113,8 +123,15 @@ export class MaskuraClient {
     return new Uint8Array(await resp.arrayBuffer());
   }
 
-  /** Decrypt current hybrid or legacy RSA envelopes in `payload`. */
+  /**
+   * Decrypt an object payload. `MSKURA01` whole-object envelopes decrypt to
+   * the original binary; everything else keeps the JSON field-envelope
+   * behavior (hybrid or legacy RSA).
+   */
   static async decryptPayload(payload: Uint8Array, privateKeyPem: string): Promise<Uint8Array> {
+    if (looksLikeObjectEnvelope(payload)) {
+      return MaskuraClient.decryptObjectPayload(payload, privateKeyPem);
+    }
     const hybrid = privateKeyPem.includes(`-----BEGIN ${HYBRID_PRIVATE_LABEL}-----`);
     const algorithm = hybrid ? HYBRID_ALG : LEGACY_RSA_ALG;
     const privateKey = hybrid
@@ -160,14 +177,19 @@ export class MaskuraClient {
     return new Uint8Array(out);
   }
 
-  private static parseHybridPrivateKey(pem: string): HybridPrivateKey {
+  /** @internal */ static parseHybridPrivateKey(pem: string): HybridPrivateKey {
     const raw = MaskuraClient.pemToBytes(pem, HYBRID_PRIVATE_LABEL);
     const expected = X25519_KEY_LEN + MLKEM_SEED_LEN;
     if (raw.length !== expected) {
       throw new Error(`Hybrid private key must contain ${expected} bytes, got ${raw.length}.`);
     }
+    const x25519Secret = raw.slice(0, X25519_KEY_LEN);
     const mlkem = ml_kem768.keygen(raw.slice(X25519_KEY_LEN));
-    return { x25519Secret: raw.slice(0, X25519_KEY_LEN), mlkemSecret: mlkem.secretKey };
+    return {
+      x25519Secret,
+      mlkemSecret: mlkem.secretKey,
+      publicKey: MaskuraClient.concat(x25519.getPublicKey(x25519Secret), mlkem.publicKey),
+    };
   }
 
   private static async decryptHybridEnvelope(env: any, key: HybridPrivateKey): Promise<Uint8Array> {
@@ -224,7 +246,7 @@ export class MaskuraClient {
     return globalThis.crypto.getRandomValues(new Uint8Array(length));
   }
 
-  private static concat(...arrays: Uint8Array[]): Uint8Array {
+  /** @internal */ static concat(...arrays: Uint8Array[]): Uint8Array {
     const output = new Uint8Array(arrays.reduce((sum, value) => sum + value.length, 0));
     let offset = 0;
     for (const value of arrays) {
@@ -246,7 +268,7 @@ export class MaskuraClient {
     return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
   }
 
-  private static pemToBytes(pem: string, label: string): Uint8Array {
+  /** @internal */ static pemToBytes(pem: string, label: string): Uint8Array {
     const begin = `-----BEGIN ${label}-----`;
     const end = `-----END ${label}-----`;
     const value = pem.trim();
@@ -259,6 +281,12 @@ export class MaskuraClient {
   private static b64ToBytes(value: string): Uint8Array {
     const binary = atob(value);
     return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  }
+
+  /** Decrypt a whole `MSKURA01` envelope buffer (see ObjectEnvelopeDecryptor for streaming). */
+  static async decryptObjectPayload(payload: Uint8Array, privateKeyPem: string): Promise<Uint8Array> {
+    const decryptor = new ObjectEnvelopeDecryptor(privateKeyPem);
+    return decryptor.decryptAll(payload);
   }
 
   private static indexOf(haystack: number[], needle: number[], from: number): number {
@@ -275,4 +303,192 @@ export class MaskuraClient {
 interface HybridPrivateKey {
   x25519Secret: Uint8Array;
   mlkemSecret: Uint8Array;
+  publicKey: Uint8Array;
+}
+
+function readU32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) * 0x1000000) +
+    ((bytes[offset + 1] ?? 0) << 16) +
+    ((bytes[offset + 2] ?? 0) << 8) +
+    (bytes[offset + 3] ?? 0)
+  );
+}
+
+function looksLikeObjectEnvelope(payload: Uint8Array): boolean {
+  return payload.length >= 6 && OBJECT_MAGIC.every((value, index) => payload[index] === value);
+}
+
+/**
+ * Streaming decryptor for the `MSKURA01` whole-object envelope. `push`
+ * resolves plaintext only for fully authenticated frames, and that output
+ * stays provisional until `finish` confirms the final frame, the object
+ * totals, and the absence of trailing data. Never publish staged plaintext
+ * before `finish` resolves.
+ */
+export class ObjectEnvelopeDecryptor {
+  private readonly keyPair: HybridPrivateKey;
+  private readonly fingerprint: Uint8Array;
+  private header: Uint8Array | null = null;
+  private headerDigest: Uint8Array | null = null;
+  private aesKey: CryptoKey | null = null;
+  private noncePrefix = new Uint8Array(4);
+  private chunkSize = 0;
+  private keyId = "";
+  private pending: number[] = [];
+  private index = 0;
+  private total = 0;
+  private finalSeen = false;
+
+  constructor(privateKeyPem: string) {
+    this.keyPair = MaskuraClient.parseHybridPrivateKey(privateKeyPem);
+    this.fingerprint = sha256(this.keyPair.publicKey);
+  }
+
+  async push(data: Uint8Array): Promise<Uint8Array> {
+    if (this.finalSeen) {
+      if (data.length > 0) throw new Error("bytes follow the final frame");
+      return new Uint8Array(0);
+    }
+    for (let i = 0; i < data.length; i++) this.pending.push(data[i]!);
+    const out: number[] = [];
+    if (this.header === null) {
+      await this.tryParseHeader();
+    }
+    if (this.header === null) return new Uint8Array(0);
+    while (true) {
+      const frame = this.takeFrame();
+      if (frame === null) break;
+      const plain = await this.decryptFrame(frame.flags, frame.body);
+      for (let i = 0; i < plain.length; i++) out.push(plain[i]!);
+    }
+    return new Uint8Array(out);
+  }
+
+  async finish(): Promise<{ plaintextBytes: number; keyId: string; totalChunks: number }> {
+    if (this.pending.length > 0) throw new Error("envelope ended inside an incomplete frame");
+    if (!this.finalSeen) throw new Error("envelope ended before the final frame");
+    return { plaintextBytes: this.total, keyId: this.keyId, totalChunks: this.index };
+  }
+
+  async decryptAll(payload: Uint8Array): Promise<Uint8Array> {
+    const out = await this.push(payload);
+    await this.finish();
+    return out;
+  }
+
+  private async tryParseHeader(): Promise<void> {
+    const bytes = new Uint8Array(this.pending);
+    if (bytes.length < 8) return;
+    if (!OBJECT_MAGIC.every((value, index) => bytes[index] === value)) {
+      throw new Error("not a whole-object envelope");
+    }
+    if (bytes[6] !== OBJECT_VERSION[0] || bytes[7] !== OBJECT_VERSION[1]) {
+      throw new Error("unsupported whole-object envelope version");
+    }
+    if (bytes.length < 12) return;
+    const headerLen = readU32BE(bytes, 8);
+    if (headerLen > OBJECT_MAX_HEADER) throw new Error("whole-object header is too large");
+    if (headerLen < OBJECT_FIXED_HEADER + 1) throw new Error("whole-object header is too short");
+    if (bytes.length < headerLen) return;
+    const keyIdLen = bytes[12] ?? 0;
+    if (keyIdLen < 1 || keyIdLen > 128 || headerLen !== OBJECT_FIXED_HEADER + keyIdLen) {
+      throw new Error("header length disagrees with the key ID length");
+    }
+    const chunkSize = readU32BE(bytes, 13);
+    if (chunkSize < OBJECT_MIN_CHUNK || chunkSize > OBJECT_MAX_CHUNK) {
+      throw new Error(`invalid chunk size ${chunkSize}`);
+    }
+    const headerFingerprint = bytes.slice(21, 53);
+    if (headerFingerprint.some((value, index) => value !== this.fingerprint[index])) {
+      const keyBytes = bytes.slice(OBJECT_FIXED_HEADER, headerLen);
+      const label = new TextDecoder("utf-8", { fatal: false }).decode(keyBytes);
+      throw new Error(`envelope was encrypted for a different recipient (key id ${JSON.stringify(label)})`);
+    }
+    const wrapped = bytes.slice(53, OBJECT_FIXED_HEADER);
+    const keyBytes = bytes.slice(OBJECT_FIXED_HEADER, headerLen);
+    const header = bytes.slice(0, headerLen);
+    this.pending.splice(0, headerLen);
+    if (wrapped.length !== X25519_KEY_LEN + MLKEM_CIPHERTEXT_LEN) {
+      throw new Error("wrapped data key has an invalid length");
+    }
+    const shared = MaskuraClient.concat(
+      x25519.getSharedSecret(this.keyPair.x25519Secret, wrapped.slice(0, X25519_KEY_LEN)),
+      ml_kem768.decapsulate(wrapped.slice(X25519_KEY_LEN), this.keyPair.mlkemSecret),
+    );
+    const dek = hkdf(sha256, shared, new Uint8Array(0), WHOLE_OBJECT_KDF_INFO, 32);
+    this.header = header;
+    this.headerDigest = sha256(header);
+    this.noncePrefix = header.slice(17, 21);
+    this.chunkSize = chunkSize;
+    this.keyId = new TextDecoder("utf-8", { fatal: true }).decode(keyBytes);
+    this.aesKey = await globalThis.crypto.subtle.importKey("raw", dek, "AES-GCM", false, [
+      "decrypt",
+    ]);
+  }
+
+  private takeFrame(): { flags: number; body: Uint8Array } | null {
+    if (this.pending.length < 5) return null;
+    const flags = this.pending[0]!;
+    if (flags & ~0x01) throw new Error("frame flags carry bits outside the final marker");
+    const declared = readU32BE(new Uint8Array(this.pending.slice(1, 5)), 0);
+    if (declared < OBJECT_TAG_LEN || declared > this.chunkSize + OBJECT_TAG_LEN) {
+      throw new Error(`frame ciphertext length ${declared} is out of bounds`);
+    }
+    if (this.pending.length < 5 + declared) return null;
+    const body = new Uint8Array(this.pending.splice(0, 5 + declared)).slice(5);
+    return { flags, body };
+  }
+
+  private async decryptFrame(flags: number, body: Uint8Array): Promise<Uint8Array> {
+    if (this.aesKey === null || this.headerDigest === null) {
+      throw new Error("whole-object session not started");
+    }
+    const isFinal = (flags & 0x01) === 1;
+    const plaintextLen = body.length - OBJECT_TAG_LEN;
+    if (!isFinal && plaintextLen !== this.chunkSize) {
+      throw new Error("non-final frame carries a partial chunk");
+    }
+    const totalChunks = isFinal ? this.index + 1 : 0;
+    const totalBytes = isFinal ? this.total + plaintextLen : 0;
+    const aad = new Uint8Array(32 + 8 + 1 + 4 + 8 + 8);
+    aad.set(this.headerDigest, 0);
+    const view = new DataView(aad.buffer);
+    let offset = 32;
+    const putBE = (value: number, size: number) => {
+      for (let i = size - 1; i >= 0; i--) {
+        aad[offset + i] = value % 256;
+        value = Math.floor(value / 256);
+      }
+      offset += size;
+    };
+    // chunk_index (u64) — safe below 2^53 frame counts.
+    putBE(this.index, 8);
+    aad[offset++] = flags;
+    putBE(plaintextLen, 4);
+    putBE(totalChunks, 8);
+    putBE(totalBytes, 8);
+    const nonce = new Uint8Array(12);
+    nonce.set(this.noncePrefix, 0);
+    for (let i = 0; i < 8; i++) {
+      nonce[4 + i] = Math.floor(this.index / 2 ** (8 * (7 - i))) % 256;
+    }
+    let plaintext: ArrayBuffer;
+    try {
+      plaintext = await globalThis.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
+        this.aesKey,
+        body,
+      );
+    } catch {
+      throw new Error("frame authentication failed");
+    }
+    this.index += 1;
+    this.total += plaintextLen;
+    if (isFinal) {
+      if (this.pending.length > 0) throw new Error("bytes follow the final frame");
+      this.finalSeen = true;
+    }
+    return new Uint8Array(plaintext);
+  }
 }

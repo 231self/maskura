@@ -433,6 +433,32 @@ pub(crate) fn s3_head_metadata(
     metadata
 }
 
+/// Body limits used for raw reads inside an encrypted scope: ciphertext is
+/// legitimately larger than the plaintext source limit (ADR 0039).
+pub(crate) fn ciphertext_read_limits(state: &AppState) -> BodyLimits {
+    let mut limits = state.source_body_limits;
+    limits.max_bytes = limits.max_bytes.max(state.max_pipeline_output_bytes);
+    limits
+}
+
+/// Whether an object carries a well-formed whole-object encryption marker
+/// set (operational guard; client-side envelope verification is
+/// authoritative).
+pub(crate) fn encryption_markers_present(metadata: &ObjectMetadata) -> bool {
+    let encryption = metadata
+        .headers
+        .get("x-amz-meta-maskura-encryption")
+        .and_then(|value| value.to_str().ok());
+    if encryption != Some(maskura_object_crypto::envelope::ENCRYPTION_MARKER) {
+        return false;
+    }
+    metadata
+        .headers
+        .get("x-amz-meta-maskura-key-id")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|key_id| crate::transaction::metadata::decode_key_id_hex(key_id).is_some())
+}
+
 pub(crate) fn forwarded_read_headers(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded = HeaderMap::new();
     for name in [
@@ -456,6 +482,7 @@ pub(crate) async fn open_http_object(
     headers: &HeaderMap,
     head_only: bool,
 ) -> Result<OpenedObject, OpenObjectError> {
+    let body_limits = state.source_body_limits;
     let client = state
         .presigned_http_policy
         .client_for(&url)
@@ -497,12 +524,7 @@ pub(crate) async fn open_http_object(
     } else {
         axum::body::Body::new(body)
     };
-    Ok(OpenedObject::new(
-        parts.status,
-        metadata,
-        body,
-        state.source_body_limits,
-    ))
+    Ok(OpenedObject::new(parts.status, metadata, body, body_limits))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -613,6 +635,7 @@ pub(crate) async fn open_backend_object(
     headers: &HeaderMap,
     version: Option<&str>,
     head_only: bool,
+    body_limits: BodyLimits,
 ) -> Result<OpenedObject, OpenObjectError> {
     if version.is_some() && !matches!(&backend, ResolvedBackend::File(_)) {
         return Err(OpenObjectError::UnsupportedVersion);
@@ -648,7 +671,7 @@ pub(crate) async fn open_backend_object(
                     StatusCode::OK,
                     s3_head_metadata(&output),
                     axum::body::Body::empty(),
-                    state.source_body_limits,
+                    body_limits,
                 ));
             }
             let mut request = client.get_object().bucket(bucket).key(key);
@@ -675,12 +698,7 @@ pub(crate) async fn open_backend_object(
             };
             let metadata = s3_get_metadata(&output);
             let body = s3_response_body(output.body, "get_object_body");
-            Ok(OpenedObject::new(
-                status,
-                metadata,
-                body,
-                state.source_body_limits,
-            ))
+            Ok(OpenedObject::new(status, metadata, body, body_limits))
         }
         ResolvedBackend::Managed(storage) => {
             let logical = managed_logical_key(auth, bucket, key);
@@ -707,7 +725,7 @@ pub(crate) async fn open_backend_object(
                     StatusCode::OK,
                     s3_head_metadata(&output),
                     axum::body::Body::empty(),
-                    state.source_body_limits,
+                    body_limits,
                 ));
             }
             let output = if storage.managed_mode() == ManagedStreamingMode::Off
@@ -734,12 +752,7 @@ pub(crate) async fn open_backend_object(
             };
             let metadata = s3_get_metadata(&output);
             let body = s3_response_body(output.body, "managed_get_object_body");
-            Ok(OpenedObject::new(
-                status,
-                metadata,
-                body,
-                state.source_body_limits,
-            ))
+            Ok(OpenedObject::new(status, metadata, body, body_limits))
         }
         ResolvedBackend::File(store) => {
             if head_only {
@@ -771,7 +784,7 @@ pub(crate) async fn open_backend_object(
                     StatusCode::OK,
                     metadata,
                     axum::body::Body::empty(),
-                    state.source_body_limits,
+                    body_limits,
                 ));
             }
             let object = store
@@ -815,12 +828,7 @@ pub(crate) async fn open_backend_object(
                 object.reader,
                 state.source_body_limits.max_frame_bytes.max(1),
             ));
-            Ok(OpenedObject::new(
-                status,
-                metadata,
-                body,
-                state.source_body_limits,
-            ))
+            Ok(OpenedObject::new(status, metadata, body, body_limits))
         }
         ResolvedBackend::Memory(store) => {
             if head_only {
@@ -843,7 +851,7 @@ pub(crate) async fn open_backend_object(
                     StatusCode::OK,
                     metadata,
                     axum::body::Body::empty(),
-                    state.source_body_limits,
+                    body_limits,
                 ));
             }
             let (object, stored) = store
@@ -874,12 +882,7 @@ pub(crate) async fn open_backend_object(
                 data,
                 state.source_body_limits.max_frame_bytes,
             ));
-            Ok(OpenedObject::new(
-                status,
-                metadata,
-                body,
-                state.source_body_limits,
-            ))
+            Ok(OpenedObject::new(status, metadata, body, body_limits))
         }
     }
 }
@@ -1983,7 +1986,7 @@ pub(crate) async fn s3_get(
     // projection. No client input selects a representation. A key in an
     // operator byte-preserving scope resolves to the explicit passthrough
     // assignment (ADR 0036).
-    let (resolution, byte_preserving) = match resolve_request_pipeline(
+    let (resolution, request_scope) = match resolve_request_pipeline(
         &state,
         auth.workspace_id().as_str(),
         &bucket,
@@ -1992,7 +1995,7 @@ pub(crate) async fn s3_get(
     )
     .await
     {
-        Ok(scoped) => (scoped.resolution, scoped.byte_preserving),
+        Ok(scoped) => (scoped.resolution, scoped.scope),
         Err(error) => {
             record_failed_pipeline_attempt(
                 state.control.as_ref(),
@@ -2028,6 +2031,22 @@ pub(crate) async fn s3_get(
         Ok(grant) => grant,
         Err(response) => return response,
     };
+    // ADR 0039: a completed encrypted object is one envelope with no
+    // ciphertext part map; part-number reads fail closed instead of silently
+    // returning the whole object. Range reads stay supported.
+    if request_scope == RequestScope::Encrypted && params.part_number.is_some() {
+        return release_failure(
+            state.control.as_ref(),
+            &auth.context,
+            &grant,
+            &key,
+            s3_error::invalid_request(
+                &key,
+                "partNumber is not supported for whole-object encrypted reads",
+            ),
+        )
+        .await;
+    }
     let mut pipeline_snapshot = if transformed_read {
         match state.gateway.snapshot_for(&resolution).await {
             Ok(snapshot) => Some(snapshot),
@@ -2082,7 +2101,7 @@ pub(crate) async fn s3_get(
     }
     freeze_read_placement(&mut selection, auth.workspace_id().as_str(), &bucket, &key).await;
     let backend = &selection.backend;
-    if let Some(error) = byte_preserving_backend_rejection(byte_preserving, backend) {
+    if let Some(error) = byte_preserving_backend_rejection(request_scope, backend) {
         return release_failure(
             state.control.as_ref(),
             &auth.context,
@@ -2195,6 +2214,7 @@ pub(crate) async fn s3_get(
             &headers,
             params.version_id.as_deref(),
             true,
+            state.source_body_limits,
         )
         .await
         {
@@ -2259,6 +2279,7 @@ pub(crate) async fn s3_get(
                 &headers,
                 params.version_id.as_deref(),
                 false,
+                state.source_body_limits,
             )
             .await
             {
@@ -2310,6 +2331,7 @@ pub(crate) async fn s3_get(
                 &headers,
                 params.version_id.as_deref(),
                 false,
+                state.source_body_limits,
             )
             .await
             {
@@ -2362,6 +2384,7 @@ pub(crate) async fn s3_get(
             &headers,
             params.version_id.as_deref(),
             false,
+            state.source_body_limits,
         )
         .await
         {
@@ -2469,6 +2492,11 @@ pub(crate) async fn s3_get(
         )
         .await;
     }
+    let raw_body_limits = if request_scope == RequestScope::Encrypted {
+        ciphertext_read_limits(&state)
+    } else {
+        state.source_body_limits
+    };
     let object = match open_backend_object(
         &state,
         backend.clone(),
@@ -2478,6 +2506,7 @@ pub(crate) async fn s3_get(
         &headers,
         params.version_id.as_deref(),
         false,
+        raw_body_limits,
     )
     .await
     {
@@ -2493,6 +2522,20 @@ pub(crate) async fn s3_get(
             .await;
         }
     };
+    // ADR 0039 fail-closed marker gate: an encrypted read scope never serves
+    // bytes that lack the whole-object encryption marker set.
+    if request_scope == RequestScope::Encrypted && !encryption_markers_present(&object.metadata) {
+        object.cancellation.cancel();
+        drop(object);
+        return release_failure(
+            state.control.as_ref(),
+            &auth.context,
+            &grant,
+            &key,
+            s3_error::access_denied(&key),
+        )
+        .await;
+    }
     if let Some(status) = conditional_read_status(&headers, &object.metadata) {
         let response = conditional_read_response(object, status);
         return release_failure(
@@ -2539,7 +2582,7 @@ pub(crate) async fn s3_head(
     // denies until transformed metadata is available; an unassigned scope
     // denies. A key in an operator byte-preserving scope is an explicit
     // passthrough assignment (ADR 0036).
-    let (resolution, byte_preserving) = match resolve_request_pipeline(
+    let (resolution, request_scope) = match resolve_request_pipeline(
         &state,
         auth.workspace_id().as_str(),
         &bucket,
@@ -2548,7 +2591,7 @@ pub(crate) async fn s3_head(
     )
     .await
     {
-        Ok(scoped) => (scoped.resolution, scoped.byte_preserving),
+        Ok(scoped) => (scoped.resolution, scoped.scope),
         Err(error) => {
             record_failed_pipeline_attempt(
                 state.control.as_ref(),
@@ -2581,6 +2624,19 @@ pub(crate) async fn s3_head(
         Ok(grant) => grant,
         Err(response) => return response,
     };
+    if request_scope == RequestScope::Encrypted && params.part_number.is_some() {
+        return release_failure(
+            state.control.as_ref(),
+            &auth.context,
+            &grant,
+            &key,
+            s3_error::invalid_request(
+                &key,
+                "partNumber is not supported for whole-object encrypted reads",
+            ),
+        )
+        .await;
+    }
     if !resolution.explicit_passthrough {
         let response = s3_error::invalid_request(
             &key,
@@ -2622,7 +2678,7 @@ pub(crate) async fn s3_head(
     }
     freeze_read_placement(&mut selection, auth.workspace_id().as_str(), &bucket, &key).await;
     let backend = &selection.backend;
-    if let Some(error) = byte_preserving_backend_rejection(byte_preserving, backend) {
+    if let Some(error) = byte_preserving_backend_rejection(request_scope, backend) {
         return release_failure(
             state.control.as_ref(),
             &auth.context,
@@ -2670,6 +2726,11 @@ pub(crate) async fn s3_head(
         )
         .await;
     }
+    let head_body_limits = if request_scope == RequestScope::Encrypted {
+        ciphertext_read_limits(&state)
+    } else {
+        state.source_body_limits
+    };
     match open_backend_object(
         &state,
         backend.clone(),
@@ -2679,10 +2740,23 @@ pub(crate) async fn s3_head(
         &headers,
         params.version_id.as_deref(),
         true,
+        head_body_limits,
     )
     .await
     {
         Ok(object) => {
+            if request_scope == RequestScope::Encrypted
+                && !encryption_markers_present(&object.metadata)
+            {
+                return release_failure(
+                    state.control.as_ref(),
+                    &auth.context,
+                    &grant,
+                    &key,
+                    s3_error::access_denied(&key),
+                )
+                .await;
+            }
             if let Some(status) = conditional_read_status(&headers, &object.metadata) {
                 let response = conditional_read_response(object, status);
                 return release_failure(
@@ -2707,7 +2781,7 @@ pub(crate) async fn s3_head(
                 )
                 .await;
             };
-            if object_bytes > state.source_body_limits.max_bytes {
+            if object_bytes > head_body_limits.max_bytes {
                 return release_failure(
                     state.control.as_ref(),
                     &auth.context,
@@ -3487,8 +3561,11 @@ pub(crate) async fn s3_post(
         return response;
     }
     if params.uploads.is_some() {
+        if let Some(response) = reserved_marker_rejection(&parts.headers, &key) {
+            return response;
+        }
         let resolution_started = Instant::now();
-        let (resolution, byte_preserving) = match resolve_request_pipeline(
+        let (resolution, request_scope) = match resolve_request_pipeline(
             &state,
             auth.workspace_id().as_str(),
             &bucket,
@@ -3497,7 +3574,7 @@ pub(crate) async fn s3_post(
         )
         .await
         {
-            Ok(scoped) => (scoped.resolution, scoped.byte_preserving),
+            Ok(scoped) => (scoped.resolution, scoped.scope),
             Err(error) => {
                 let operation = request_operation_identity();
                 record_failed_pipeline_attempt(
@@ -3522,7 +3599,7 @@ pub(crate) async fn s3_post(
             };
         selection.resolve_managed_placement(auth.workspace_id().as_str(), &bucket, &key);
         let backend = &selection.backend;
-        if let Some(error) = byte_preserving_backend_rejection(byte_preserving, backend) {
+        if let Some(error) = byte_preserving_backend_rejection(request_scope, backend) {
             return pipeline_error_response(&key, &error);
         }
         let policy = match enforce_policy(
@@ -3552,12 +3629,11 @@ pub(crate) async fn s3_post(
         // create of a table-root document or sub-unit fails closed after the
         // policy gate has covered the request.
         if let Some(error) = crate::server::iceberg::multipart_table_rejection(
-            &state,
-            auth.workspace_id().as_str(),
             backend,
             &bucket,
             &key,
             crate::server::iceberg::content_type_of(&parts.headers),
+            request_scope,
         )
         .await
         {
@@ -3590,6 +3666,37 @@ pub(crate) async fn s3_post(
             Ok(snapshot) => snapshot,
             Err(error) => return s3_error::internal_error(&key, &error.to_string()),
         };
+        // The upload id is generated before snapshot construction because the
+        // encrypted seed payload binds to it (ADR 0039).
+        let upload_id = Uuid::now_v7().to_string();
+        let encryption_seed = if request_scope == RequestScope::Encrypted {
+            let Some(staging) = staged_multipart(&state) else {
+                return s3_error::multipart_not_supported(&key);
+            };
+            let seed = rand::random::<[u8; crate::multipart_staging::ENCRYPTION_SEED_BYTES]>();
+            let payload = crate::multipart_staging::build_seed_payload(
+                &seed,
+                auth.workspace_id().as_str(),
+                &bucket,
+                &key,
+                &upload_id,
+                &resolution.locator.fingerprint,
+            );
+            let wrapped = match staging.wrapping.wrap(&payload) {
+                Ok(wrapped) => wrapped,
+                Err(_error) => {
+                    return s3_error::internal_error(
+                        &key,
+                        "cannot persist the upload encryption seed",
+                    );
+                }
+            };
+            Some(crate::multipart_staging::WrappedEncryptionSeed::new(
+                wrapped,
+            ))
+        } else {
+            None
+        };
         let snapshot = match multipart_snapshot(
             &parts.headers,
             backend,
@@ -3599,10 +3706,15 @@ pub(crate) async fn s3_post(
             // approval evidence to retain in the staged-artifact digest.
             policy.is_bound().then_some(policy),
         ) {
-            Ok(snapshot) => snapshot,
+            Ok(mut snapshot) => {
+                snapshot.encryption_seed = encryption_seed;
+                snapshot
+            }
             Err(detail) => return s3_error::invalid_request(&key, detail),
         };
-        let upload_id = Uuid::now_v7().to_string();
+        if let Err(detail) = validate_multipart_checksum_mode(&snapshot) {
+            return s3_error::invalid_argument(&key, detail);
+        }
         let managed_registration = if let ResolvedBackend::Managed(storage) = &backend {
             match storage
                 .begin_managed_multipart(&upload_id, auth.workspace_id().as_str())
@@ -3640,9 +3752,6 @@ pub(crate) async fn s3_post(
             destination_commit: None,
             completion_result: None,
         };
-        if let Err(detail) = validate_multipart_checksum_mode(&upload.snapshot) {
-            return s3_error::invalid_argument(&key, detail);
-        }
         return match staging.repository.create(upload).await {
             Ok(()) => {
                 if let Some((storage, epoch)) = &managed_registration

@@ -49,9 +49,11 @@ in front of storage you already use.
   SBOM, and provenance attestations.
 
 Official plugins include PII redaction, focused email/SSN/payment-card filters,
-hybrid envelope encryption, deterministic encryption, and a no-op baseline. The
-same data path is available to AWS-compatible tools, the `maskura` CLI, Python
-and TypeScript clients, and the local MCP server.
+hybrid envelope encryption, whole-object encryption (policy-required
+`MSKURA01` envelopes for arbitrary binaries, decrypted only client-side),
+deterministic encryption, and a no-op baseline. The same data path is
+available to AWS-compatible tools, the `maskura` CLI, Python and TypeScript
+clients, and the local MCP server.
 
 ## Quickstart
 
@@ -60,7 +62,7 @@ a single-node S3-compatible server backed by a Docker volume:
 
 ```bash
 docker run -p 127.0.0.1:9000:9000 -v maskura-data:/data \
-ghcr.io/231self/maskura/maskura:v0.7.37
+ghcr.io/231self/maskura/maskura:v0.8.0
 ```
 
 The first time it starts, the gateway prints a root access key and secret. Use

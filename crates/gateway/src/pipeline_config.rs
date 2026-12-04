@@ -17,11 +17,11 @@ use maskura_pipeline_config::{
 use maskura_wasm_runtime::SensitiveGrant;
 
 use crate::pipeline::{
-    PipelineDirection, PipelineLocator, PipelineResolution, PipelineResolver, PipelineStep,
-    resolution_fingerprint,
+    PipelineDirection, PipelineLocator, PipelineResolution, PipelineResolver, PipelineScope,
+    PipelineStep, resolution_fingerprint, resolution_fingerprint_scoped,
 };
 use crate::plugin_registry::{
-    PipelineLimits, PluginCapabilities, PluginRegistry, TRANSFORMER_WORLD,
+    OBJECT_WORLD, PipelineLimits, PluginCapabilities, PluginRegistry, TRANSFORMER_WORLD,
 };
 
 /// One component available to file-based resolution.
@@ -126,6 +126,7 @@ impl CatalogEntry {
             config_json: step.config_json().map_err(config_error)?,
             capabilities: self.capabilities,
             sensitive_grant: sensitive_grant(&step.grant),
+            world: self.world_version.clone(),
         })
     }
 }
@@ -187,6 +188,7 @@ impl SignedTomlPipelineResolver {
     }
 
     pub fn validate_all(&self) -> Result<(), MaskuraError> {
+        self.validate_encryption()?;
         if let Some(pipeline) = &self.file.write {
             self.validate_pipeline("write", pipeline)?;
         }
@@ -250,6 +252,42 @@ impl SignedTomlPipelineResolver {
         }
         Ok(())
     }
+
+    /// Every declared encryption rule must resolve to an exactly-pinned
+    /// object-world component (identity-bound when the file carries an
+    /// identity section) and must not overlap an operator byte-preserving
+    /// scope. Startup fails closed on any violation.
+    fn validate_encryption(&self) -> Result<(), MaskuraError> {
+        for (index, rule) in self.file.encryption.iter().enumerate() {
+            let label = format!("encryption[{index}]");
+            let entry = self.catalog.lookup(&rule.plugin).map_err(|error| {
+                MaskuraError::new(error.code(), format!("{label}: {}", error.message()))
+            })?;
+            if entry.world_version != OBJECT_WORLD {
+                return Err(MaskuraError::new(
+                    codes::CONFIG_INVALID,
+                    format!(
+                        "{label} plugin {} uses world {:?}; expected {OBJECT_WORLD:?}",
+                        rule.plugin, entry.world_version
+                    ),
+                ));
+            }
+            rule.effective_chunk_size().map_err(config_error)?;
+            let config_json = rule.canonical_config_json().map_err(config_error)?;
+            if let Some(identity) = self.file.identity.as_ref() {
+                verify_encryption_identity_entry(
+                    identity,
+                    &rule.plugin,
+                    &entry.component_hash,
+                    &config_json,
+                )
+                .map_err(|error| {
+                    MaskuraError::new(error.code(), format!("{label}: {}", error.message()))
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -291,7 +329,92 @@ impl PipelineResolver for SignedTomlPipelineResolver {
             policy_generation: None,
             explicit_passthrough: pipeline.explicit_passthrough,
             limits: self.limits,
+            scope: crate::pipeline::PipelineScope::Normal,
         })
+    }
+
+    /// Whole-object encryption selection seam (ADR 0039). A key matching an
+    /// `[[encryption]]` rule receives the encrypted write resolution (one
+    /// object-transformer step) or the encrypted read resolution (explicit
+    /// raw passthrough). Non-matching keys return `None` so the caller keeps
+    /// the normal pipeline. Encryption rules never appear in `resolve`: the
+    /// non-key-aware method always yields `scope = normal`.
+    async fn resolve_for_key(
+        &self,
+        workspace_id: &str,
+        bucket: &str,
+        key: &str,
+        direction: PipelineDirection,
+    ) -> Result<Option<PipelineResolution>, MaskuraError> {
+        let Some(rule) = self
+            .file
+            .select_encryption(workspace_id, bucket, key)
+            .map_err(config_error)?
+        else {
+            return Ok(None);
+        };
+        let entry = self.catalog.lookup(&rule.plugin)?;
+        if entry.world_version != OBJECT_WORLD {
+            return Err(MaskuraError::new(
+                codes::CONFIG_INVALID,
+                format!(
+                    "encryption plugin {} uses world {:?}; expected {OBJECT_WORLD:?}",
+                    rule.plugin, entry.world_version
+                ),
+            ));
+        }
+        let config_json = rule.canonical_config_json().map_err(config_error)?;
+        if let Some(identity) = self.file.identity.as_ref() {
+            verify_encryption_identity_entry(
+                identity,
+                &rule.plugin,
+                &entry.component_hash,
+                &config_json,
+            )?;
+        }
+        let limits = self.limits;
+        let scope = PipelineScope::Encrypted;
+        let (steps, explicit_passthrough) = match direction {
+            PipelineDirection::Write => (
+                vec![PipelineStep {
+                    component_hash: entry.component_hash.clone(),
+                    plugin_version_id: None,
+                    enabled: true,
+                    version: Some(entry.version.clone()),
+                    config_json: Some(config_json),
+                    capabilities: entry.capabilities,
+                    sensitive_grant: maskura_wasm_runtime::SensitiveGrant {
+                        entropy_seed: true,
+                        ..maskura_wasm_runtime::SensitiveGrant::NONE
+                    },
+                    world: OBJECT_WORLD.to_string(),
+                }],
+                false,
+            ),
+            PipelineDirection::Read => (Vec::new(), true),
+        };
+        let fingerprint = resolution_fingerprint_scoped(
+            direction,
+            &self.revision,
+            &steps,
+            explicit_passthrough,
+            limits,
+            None,
+            None,
+            scope,
+        );
+        Ok(Some(PipelineResolution {
+            locator: PipelineLocator {
+                revision: self.revision.clone(),
+                fingerprint,
+                assignment_id: None,
+            },
+            steps,
+            policy_generation: None,
+            explicit_passthrough,
+            limits,
+            scope,
+        }))
     }
 }
 
@@ -336,6 +459,41 @@ fn verify_identity_entry(
 
 fn config_error(error: ConfigError) -> MaskuraError {
     MaskuraError::new(error.code(), error.to_string())
+}
+
+/// Fail closed unless the export identity binds the encryption plugin's
+/// exact bytes and its canonical encryption-config digest.
+fn verify_encryption_identity_entry(
+    identity: &maskura_pipeline_config::IdentitySection,
+    plugin: &maskura_pipeline_config::PluginRef,
+    component_hash: &str,
+    config_json: &str,
+) -> Result<(), MaskuraError> {
+    let entry = identity.get(plugin).ok_or_else(|| {
+        MaskuraError::new(
+            codes::CONFIG_INVALID,
+            format!("plugin {plugin} has no identity entry"),
+        )
+    })?;
+    if entry.sha256 != component_hash {
+        return Err(MaskuraError::new(
+            codes::CONFIG_INVALID,
+            format!(
+                "identity digest for {plugin} is {} but the resolved component is {component_hash}",
+                entry.sha256
+            ),
+        ));
+    }
+    if let Some(pinned) = &entry.config_hash {
+        let actual = maskura_pipeline_config::config_hash_of(config_json);
+        if *pinned != actual {
+            return Err(MaskuraError::new(
+                codes::CONFIG_INVALID,
+                format!("identity config_hash for {plugin} does not match the encryption config"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sensitive_grant(grants: &[String]) -> SensitiveGrant {
@@ -412,6 +570,220 @@ plugin = "stable-encrypt"
     fn resolver() -> SignedTomlPipelineResolver {
         let file = PipelineFile::from_toml_str(FILE).unwrap();
         SignedTomlPipelineResolver::new(file, catalog(), PipelineLimits::default()).unwrap()
+    }
+
+    fn object_entry(name: &str, version: &str, hash_byte: char) -> CatalogEntry {
+        CatalogEntry {
+            source: None,
+            component_hash: hash_byte.to_string().repeat(64),
+            name: name.to_string(),
+            version: version.to_string(),
+            world_version: OBJECT_WORLD.to_string(),
+            capabilities: PluginCapabilities::default(),
+        }
+    }
+
+    fn catalog_with_object() -> LocalPluginCatalog {
+        let mut catalog = catalog();
+        catalog
+            .entries
+            .push(object_entry("whole-object-encrypt", "1.0.0", 'f'));
+        catalog
+    }
+
+    const PEM: &str = "-----BEGIN MASKURA HYBRID PUBLIC KEY-----\nYWJjZGVm\n-----END MASKURA HYBRID PUBLIC KEY-----";
+
+    fn encrypted_file(extra: &str) -> String {
+        format!(
+            r#"schema_version = 1
+signer_id = "acme-prod"
+
+[write]
+[[write.steps]]
+plugin = "pii-default"
+
+[read]
+explicit_passthrough = true
+
+[[encryption]]
+bucket = "customer-data"
+prefix = "exports/"
+plugin = "whole-object-encrypt:1.0.0"
+key_id = "team-2026-01"
+public_key = """{PEM}"""
+chunk_size = 1048576
+{extra}"#
+        )
+    }
+
+    fn encrypted_resolver() -> SignedTomlPipelineResolver {
+        let file = PipelineFile::from_toml_str(&encrypted_file("")).unwrap();
+        SignedTomlPipelineResolver::new(file, catalog_with_object(), PipelineLimits::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn resolve_for_key_builds_encrypted_write_resolution() {
+        let resolver = encrypted_resolver();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resolution = runtime
+            .block_on(resolver.resolve_for_key(
+                "ws-1",
+                "customer-data",
+                "exports/s.csv",
+                PipelineDirection::Write,
+            ))
+            .unwrap()
+            .expect("matching key resolves encrypted");
+        assert_eq!(resolution.scope, crate::pipeline::PipelineScope::Encrypted);
+        assert_eq!(resolution.steps.len(), 1);
+        let step = &resolution.steps[0];
+        assert_eq!(step.world, OBJECT_WORLD);
+        assert_eq!(step.component_hash, "f".repeat(64));
+        assert!(step.sensitive_grant.entropy_seed);
+        assert!(!step.sensitive_grant.public_key_pem);
+        let rule = &resolver.file.encryption[0];
+        assert_eq!(
+            step.config_json.as_deref().unwrap(),
+            rule.canonical_config_json().unwrap()
+        );
+        resolution
+            .verify_fingerprint(PipelineDirection::Write)
+            .expect("resolver fingerprints its own shape");
+        // Non-matching keys and other buckets stay on the normal pipeline.
+        assert!(
+            runtime
+                .block_on(resolver.resolve_for_key(
+                    "ws-1",
+                    "customer-data",
+                    "other/s.csv",
+                    PipelineDirection::Write,
+                ))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .block_on(resolver.resolve_for_key(
+                    "ws-1",
+                    "other-bucket",
+                    "exports/s.csv",
+                    PipelineDirection::Write,
+                ))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_for_key_builds_encrypted_read_passthrough() {
+        let resolver = encrypted_resolver();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resolution = runtime
+            .block_on(resolver.resolve_for_key(
+                "ws-1",
+                "customer-data",
+                "exports/s.csv",
+                PipelineDirection::Read,
+            ))
+            .unwrap()
+            .expect("matching key resolves encrypted reads");
+        assert_eq!(resolution.scope, crate::pipeline::PipelineScope::Encrypted);
+        assert!(resolution.steps.is_empty());
+        assert!(resolution.explicit_passthrough);
+        resolution
+            .verify_fingerprint(PipelineDirection::Read)
+            .expect("read fingerprint verifies");
+    }
+
+    #[test]
+    fn resolve_never_returns_encrypted_scope() {
+        let resolver = encrypted_resolver();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for direction in [PipelineDirection::Write, PipelineDirection::Read] {
+            let resolution = runtime
+                .block_on(resolver.resolve("ws-1", "customer-data", direction))
+                .unwrap();
+            assert_eq!(
+                resolution.scope,
+                crate::pipeline::PipelineScope::Normal,
+                "{direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encryption_rule_on_transformer_world_fails_startup() {
+        let source = encrypted_file("").replace(
+            r#"plugin = "whole-object-encrypt:1.0.0""#,
+            r#"plugin = "envelope-encrypt:1.2.0""#,
+        );
+        let file = PipelineFile::from_toml_str(&source).unwrap();
+        let error = match SignedTomlPipelineResolver::new(
+            file,
+            catalog_with_object(),
+            PipelineLimits::default(),
+        ) {
+            Ok(_) => panic!("transformer world cannot serve an encryption rule"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), codes::CONFIG_INVALID);
+    }
+
+    #[test]
+    fn encryption_rule_for_missing_component_fails_startup() {
+        let source = encrypted_file("").replace(
+            r#"plugin = "whole-object-encrypt:1.0.0""#,
+            r#"plugin = "absent-plugin:1.0.0""#,
+        );
+        let file = PipelineFile::from_toml_str(&source).unwrap();
+        assert!(
+            SignedTomlPipelineResolver::new(file, catalog_with_object(), PipelineLimits::default())
+                .is_err(),
+            "missing components fail closed at startup"
+        );
+    }
+
+    #[test]
+    fn encrypted_fingerprint_is_config_sensitive() {
+        let resolver = encrypted_resolver();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let first = runtime
+            .block_on(resolver.resolve_for_key(
+                "ws-1",
+                "customer-data",
+                "exports/a",
+                PipelineDirection::Write,
+            ))
+            .unwrap()
+            .unwrap();
+        let mut other_resolver = encrypted_resolver();
+        other_resolver.file.encryption[0].key_id = "rotated-2026".to_string();
+        other_resolver.revision = other_resolver.file.revision().unwrap();
+        let second = runtime
+            .block_on(other_resolver.resolve_for_key(
+                "ws-1",
+                "customer-data",
+                "exports/a",
+                PipelineDirection::Write,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            first.locator.fingerprint, second.locator.fingerprint,
+            "recipient key rotation changes the encrypted fingerprint"
+        );
+        second
+            .verify_fingerprint(PipelineDirection::Write)
+            .expect("rotated resolution self-verifies");
     }
 
     #[test]
