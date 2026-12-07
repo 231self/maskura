@@ -3,7 +3,7 @@
 # Pre-built Wasm components committed to components/. Each invocation builds
 # one native target; the release workflow assembles its multi-arch manifest.
 
-FROM rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90 AS build
+FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
 WORKDIR /src
 ARG CARGO_BUILD_JOBS=2
 
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ARG MASKURA_GUARD_NONCE
 RUN python3 scripts/sqlite-guard.py --nonce "$MASKURA_GUARD_NONCE"
 
-FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
